@@ -387,6 +387,20 @@ jobs:
             -p:RustStaticLibPath=${{ github.workspace }}/dist/staticlib-windows-${{ matrix.arch }}/docx_storage_local.lib `
             --output dist/windows-${{ matrix.arch }}
 
+      - name: Check binaries (architecture)
+        shell: pwsh
+        run: |
+          foreach ($exe in 'docx-mcp.exe', 'docx-cli.exe') {
+            $path = "dist/windows-${{ matrix.arch }}/$exe"
+            if (-not (Test-Path $path)) { throw "$exe missing" }
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+            $expected = if ('${{ matrix.arch }}' -eq 'x64') { 0x8664 } else { 0xAA64 }
+            if ($machine -ne $expected) { throw ("{0} has machine 0x{1:X4}, expected 0x{2:X4}" -f $exe, $machine, $expected) }
+            Write-Host ("{0}: {1:N1} MB, machine 0x{2:X4}" -f $exe, ($bytes.Length / 1MB), $machine)
+          }
+
       - name: Extract version
         id: version
         shell: pwsh

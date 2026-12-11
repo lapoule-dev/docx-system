@@ -10,6 +10,8 @@
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>false</InvariantGlobalization>
     <OptimizationPreference>Size</OptimizationPreference>
+    <!-- Word COM automation (Word/Com): vtable calls through function pointers -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
