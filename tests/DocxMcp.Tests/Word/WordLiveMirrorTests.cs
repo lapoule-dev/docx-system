@@ -64,10 +64,10 @@ public class WordLiveMirrorTests : IDisposable
         Assert.Equal(0, word.ReplaceAllCalls);
         Assert.Equal(["A", "B  changed", "C", "D"], Docs.Texts(word.CurrentDocx()));
         Assert.Equal(0, word.OpenUndoRecords);
-        // Word's selection moved onto the changed block ("A" is 2 chars wide).
-        var (span, focus) = word.Focuses[^1];
+        // Word's selection moved onto the changed block.
+        var (target, focus) = word.Focuses[^1];
         Assert.Equal(WordFocus.Scroll, focus);
-        Assert.Equal(2, span.Start);
+        Assert.Equal(new WordTarget(1, 2), target);
     }
 
     [Fact]
@@ -102,8 +102,8 @@ public class WordLiveMirrorTests : IDisposable
         Assert.Equal(1, word.SetTextCalls);
         Assert.Equal(0, word.ReplaceSpanCalls);
         Assert.Equal(["A", "Hello there!"], Docs.Texts(word.CurrentDocx()));
-        // Selection on the new characters: block "A" is 2 chars, then "Hello " (6), "there" (5).
-        Assert.Equal(new WordSpan(8, 13), word.Focuses[^1].Span);
+        // Selection on the new characters of block 1: after "Hello " (6), "there" (5).
+        Assert.Equal(new WordTarget(1, 2, 6, 11), word.Focuses[^1].Target);
     }
 
     [Fact]
@@ -114,6 +114,19 @@ public class WordLiveMirrorTests : IDisposable
         Assert.Equal("text", _mirror.Push(Tenant, Session, Docs.Make("RUNS:one 2 3")).Mode);
         Assert.Equal(["one 2 3"], Docs.Texts(word.CurrentDocx()));
         Assert.Equal(0, word.ReplaceSpanCalls);
+    }
+
+    [Fact]
+    public void Backend_without_character_addressing_replaces_the_block()
+    {
+        var word = Bind(Docs.Make("A", "RUNS:Hello |world|!"));
+        word.SupportsSetText = false;
+
+        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "RUNS:Hello |there|!"));
+
+        Assert.Equal("partial", result.Mode);
+        Assert.Equal(1, word.ReplaceSpanCalls);
+        Assert.Equal(["A", "Hello there!"], Docs.Texts(word.CurrentDocx()));
     }
 
     [Fact]

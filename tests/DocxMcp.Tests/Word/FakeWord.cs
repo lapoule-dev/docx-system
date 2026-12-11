@@ -56,8 +56,8 @@ internal static class Docs
 }
 
 /// <summary>
-/// In-memory stand-in for Word: keeps a body, measures blocks as character spans
-/// (text length + 1), and applies InsertXML / Delete on whole blocks.
+/// In-memory stand-in for Word: keeps the body blocks and applies block-level
+/// InsertXML / Delete and character-level text replacement.
 /// </summary>
 internal sealed class FakeWordDocument : IWordDocument
 {
@@ -74,13 +74,16 @@ internal sealed class FakeWordDocument : IWordDocument
     public int DeleteSpanCalls { get; private set; }
     public int ReplaceAllCalls { get; private set; }
     public int SetTextCalls { get; private set; }
-    public List<(WordSpan Span, WordFocus Focus)> Focuses { get; } = [];
+    public List<(WordTarget Target, WordFocus Focus)> Focuses { get; } = [];
     public int OpenUndoRecords { get; private set; }
     public int UndoRecords { get; private set; }
     public bool Saved { get; private set; }
 
     /// <summary>Simulates Word appending an empty paragraph after a range InsertXML.</summary>
     public bool AddEmptyParagraphOnPartialInsert { get; set; }
+
+    /// <summary>Simulates a backend that cannot address characters (Office.js).</summary>
+    public bool SupportsSetText { get; set; } = true;
 
     public bool TrackRevisions { get; set; }
 
@@ -106,68 +109,53 @@ internal sealed class FakeWordDocument : IWordDocument
 
     public string ReadFlatOpc() => FlatOpc.FromDocx(CurrentDocx());
 
-    public IReadOnlyList<WordSpan> GetBlockSpans(IReadOnlyList<BlockKind> kinds)
+    private void Check(IReadOnlyList<BlockKind> kinds, int end)
     {
-        var spans = new List<WordSpan>();
-        var pos = 0;
-        for (var i = 0; i < kinds.Count; i++)
+        for (var i = 0; i < end; i++)
         {
             if (i >= _blocks.Count)
                 throw new WordMirrorDivergedException("fewer blocks");
             if (BodyBlocks.KindOf(_blocks[i]) != kinds[i])
                 throw new WordMirrorDivergedException($"kind mismatch at {i}");
-            var len = _blocks[i].InnerText.Length + 1;
-            spans.Add(new WordSpan(pos, pos + len));
-            pos += len;
         }
-        return spans;
     }
 
-    public void ReplaceSpan(WordSpan span, string flatOpc)
+    public void ReplaceBlocks(IReadOnlyList<BlockKind> kinds, int start, int end, string flatOpc)
     {
+        Check(kinds, end);
         ReplaceSpanCalls++;
-        var (first, last) = BlocksIn(span);
         var inserted = BodyOf(flatOpc);
         if (AddEmptyParagraphOnPartialInsert)
             inserted.Add(new Paragraph());
-        _blocks.RemoveRange(first, last - first + 1);
-        _blocks.InsertRange(first, inserted);
+        _blocks.RemoveRange(start, end - start);
+        _blocks.InsertRange(start, inserted);
     }
 
-    public void DeleteSpan(WordSpan span)
+    public void DeleteBlocks(IReadOnlyList<BlockKind> kinds, int start, int end)
     {
+        Check(kinds, end);
         DeleteSpanCalls++;
-        var (first, last) = BlocksIn(span);
-        _blocks.RemoveRange(first, last - first + 1);
+        _blocks.RemoveRange(start, end - start);
     }
 
-    public void SetText(WordSpan span, string text)
+    public bool TrySetText(IReadOnlyList<BlockKind> kinds, int block, int charStart, int charEnd, string text)
     {
+        if (!SupportsSetText)
+            return false;
+        Check(kinds, block + 1);
         SetTextCalls++;
-        var pos = 0;
-        foreach (var block in _blocks)
+        var at = 0;
+        foreach (var t in _blocks[block].Descendants<Text>())
         {
-            var end = pos + block.InnerText.Length + 1;
-            if (span.Start >= pos && span.End < end)
+            var len = t.Text.Length;
+            if (charStart >= at && charEnd <= at + len)
             {
-                var local = span.Start - pos;
-                var localEnd = span.End - pos;
-                var at = 0;
-                foreach (var t in block.Descendants<Text>())
-                {
-                    var len = t.Text.Length;
-                    if (local >= at && localEnd <= at + len)
-                    {
-                        t.Text = t.Text[..(local - at)] + text + t.Text[(localEnd - at)..];
-                        return;
-                    }
-                    at += len;
-                }
-                throw new InvalidOperationException("Span crosses runs.");
+                t.Text = t.Text[..(charStart - at)] + text + t.Text[(charEnd - at)..];
+                return true;
             }
-            pos = end;
+            at += len;
         }
-        throw new InvalidOperationException($"No block holds [{span.Start},{span.End}).");
+        throw new InvalidOperationException("Range crosses runs.");
     }
 
     public void ReplaceAll(string flatOpc)
@@ -176,7 +164,8 @@ internal sealed class FakeWordDocument : IWordDocument
         _blocks = BodyOf(flatOpc);
     }
 
-    public void Focus(WordSpan span, WordFocus focus) => Focuses.Add((span, focus));
+    public void Focus(IReadOnlyList<BlockKind> kinds, WordTarget target, WordFocus focus) =>
+        Focuses.Add((target, focus));
 
     public void BeginUndoRecord(string name) => OpenUndoRecords++;
 
@@ -208,24 +197,6 @@ internal sealed class FakeWordDocument : IWordDocument
             .Where(e => e is not SectionProperties)
             .Select(e => e.CloneNode(true))
             .ToList();
-    }
-
-    private (int First, int Last) BlocksIn(WordSpan span)
-    {
-        int pos = 0, first = -1, last = -1;
-        for (var i = 0; i < _blocks.Count; i++)
-        {
-            var end = pos + _blocks[i].InnerText.Length + 1;
-            if (pos >= span.Start && end <= span.End)
-            {
-                if (first < 0) first = i;
-                last = i;
-            }
-            pos = end;
-        }
-        if (first < 0)
-            throw new InvalidOperationException($"No whole block in span [{span.Start},{span.End}).");
-        return (first, last);
     }
 }
 
