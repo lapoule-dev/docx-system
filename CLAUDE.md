@@ -76,6 +76,16 @@ Implemented by `HistoryStorageClient` and `SyncStorageClient`.
 
 The Rust storage server binary (`dist/{platform}/docx-storage-local`) is auto-launched by `GrpcLauncher` via Unix socket. **After modifying Rust code, rebuild and copy**: `cargo build --release -p docx-storage-local && cp target/release/docx-storage-local dist/macos-arm64/`
 
+### Live Word Mirror (`src/DocxMcp/Word/`, Windows only)
+
+`word_open` / `docx-cli word open` shows a session in the user's running Microsoft Word and pushes every later edit into it.
+
+- **COM layer** (`Word/Com/`): late-bound `IDispatch` through vtable function pointers (NativeAOT-safe: no built-in COM interop, no `dynamic`, no PIA), all calls on one MTA thread (`ComThread`), retries while Word rejects calls.
+- **Mirror** (`Word/Live/WordLiveMirror`): the session + WAL stay the source of truth. After each WAL entry, `SyncManager.MaybeAutoSave` pushes into Word: smallest changed run of top-level blocks → `Range.InsertXML` in one Word undo record, then Word selects/scrolls to it; falls back to replacing the whole story if Word's structure diverged or the result does not read back.
+- **Binding**: stored by the Rust storage server as a `WordLive` source (`SourceType::WordLive`, persisted in the index; `sync_to_source` records status but never writes the file Word holds). Push baseline in `{storage}/word-live/{tenant}/{session}.json`, shared by the MCP server and every CLI process.
+- **Edits made in Word** become pending external changes (`WordLivePoller` in the stdio server, a check before each CLI command) and enter the WAL through `sync_external_changes`; `SyncManager.AfterExternalSync` then resets the baseline so they are not pushed back.
+- Tests use a fake Word (`tests/DocxMcp.Tests/Word/FakeWord.cs`); the COM layer itself can only be exercised on Windows with Word installed.
+
 ### Typed Path System (`src/DocxMcp/Paths/`)
 
 Documents are navigated via typed paths like `/body/table[0]/row[1]/cell[0]/paragraph[*]`.
@@ -127,6 +137,7 @@ public sealed class SomeTools
 | `STORAGE_GRPC_URL` | _(unset)_ | Remote gRPC URL for history storage (enables dual-server mode) |
 | `SYNC_GRPC_URL` | _(unset)_ | Remote gRPC URL for sync/watch (e.g. `http://gdrive:50052`). Falls back to `STORAGE_GRPC_URL` if unset |
 | `DOCX_LAYOUT_BASELINE_RATIO` | `0.8` | `from-layout` / `document_from_layout`: baseline position inside exact-height lines (see `docs/layout-to-docx.md`) |
+| `DOCX_WORD_LIVE` | `true` (Windows) | Set `false` to disable the live Word mirror (`word_*` tools, `docx-cli word ...`) |
 
 ### Docker Compose Deployment
 

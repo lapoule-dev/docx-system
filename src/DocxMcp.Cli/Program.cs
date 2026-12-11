@@ -4,6 +4,7 @@ using DocxMcp.Diff;
 using DocxMcp.ExternalChanges;
 using DocxMcp.Grpc;
 using DocxMcp.Tools;
+using DocxMcp.Word.Live;
 using Microsoft.Extensions.Logging.Abstractions;
 
 // --- Bootstrap ---
@@ -91,6 +92,10 @@ var syncManager = new SyncManager(syncStorage, NullLogger<SyncManager>.Instance)
 var gate = new ExternalChangeGate(historyStorage);
 var docToolsLogger = NullLogger<DocumentTools>.Instance;
 
+// Live mirror into Microsoft Word (Windows only)
+if (WordLiveSetup.IsAvailable && OperatingSystem.IsWindows())
+    syncManager.LiveMirror = WordLiveSetup.CreateMirror();
+
 if (args.Length == 0)
 {
     PrintUsage();
@@ -108,9 +113,17 @@ string ResolveDocId(string idOrPath)
 
 try
 {
+    // Edits made directly in Word on a mirrored session become pending external
+    // changes before any command runs (each CLI call is a fresh process: no poller).
+    if (syncManager.LiveMirror is not null && command is not ("word" or "help" or "--help" or "-h"))
+        WordLiveSetup.DetectWordEdits(tenant.TenantId, sessions, syncManager, gate);
+
     var result = command switch
     {
         "open" => CmdOpen(args),
+
+        // Live mirror into Microsoft Word (Windows)
+        "word" => CmdWord(args),
         "list" => DocumentTools.DocumentList(docToolsLogger, tenant),
         "close" => DocumentTools.DocumentClose(tenant, syncManager, ResolveDocId(Require(args, 1, "doc_id_or_path"))),
         "save" => DocumentTools.DocumentSave(docToolsLogger, tenant, syncManager, ResolveDocId(Require(args, 1, "doc_id_or_path")), GetNonFlagArg(args, 2)),
@@ -199,6 +212,24 @@ catch (Exception ex)
 }
 
 // --- Command handlers for complex argument parsing ---
+
+// word open <doc> [--path P] [--focus scroll|front|none] [--track-changes|--no-track-changes]
+// word close <doc> [--save] | word status <doc> | word focus <doc> <scroll|front|none>
+string CmdWord(string[] a)
+{
+    var sub = Require(a, 1, "open|close|status|focus").ToLowerInvariant();
+    var docId = ResolveDocId(Require(a, 2, "doc_id_or_path"));
+    bool? track = HasFlag(a, "--track-changes") ? true : HasFlag(a, "--no-track-changes") ? false : null;
+    return sub switch
+    {
+        "open" => WordLiveTools.WordOpen(tenant, syncManager, docId,
+            OptNamed(a, "--path"), OptNamed(a, "--focus") ?? "scroll", track),
+        "close" => WordLiveTools.WordClose(tenant, syncManager, docId, HasFlag(a, "--save")),
+        "status" => WordLiveTools.WordStatus(tenant, syncManager, docId),
+        "focus" => WordLiveTools.WordSetFocus(tenant, syncManager, docId, Require(a, 3, "scroll|front|none")),
+        _ => throw new ArgumentException($"Unknown word command '{sub}': use open, close, status or focus."),
+    };
+}
 
 string CmdOpen(string[] a)
 {
@@ -752,6 +783,14 @@ static void PrintUsage()
                                  Compare session with file (default: source file)
       diff-files <file1> <file2> [--threshold 0.6] [--format text|json|patch]
                                  Compare two DOCX files on disk
+
+    Live Word mirror (Windows, Microsoft Word desktop):
+      word open <doc_id|path> [--path P] [--focus scroll|front|none] [--track-changes|--no-track-changes]
+                                  Show the session in Word; every later edit is pushed into Word
+                                  (and kept in the history) and Word scrolls to it
+      word close <doc_id|path> [--save]   Stop mirroring (Word stays open)
+      word status <doc_id|path>           Mirror state, edits made in Word, last push
+      word focus <doc_id|path> <scroll|front|none>
 
     External change commands:
       check-external <doc_id|path> [--acknowledge]

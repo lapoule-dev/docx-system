@@ -1,4 +1,6 @@
 using DocxMcp.Grpc;
+using DocxMcp.Word;
+using DocxMcp.Word.Live;
 using Microsoft.Extensions.Logging;
 
 namespace DocxMcp;
@@ -17,6 +19,16 @@ public sealed class SyncManager
     /// True when sync goes through a remote backend (GDrive, etc.) — local is not available.
     /// </summary>
     public bool IsRemoteSync { get; }
+
+    /// <summary>
+    /// Live mirror into Microsoft Word (Windows only; null elsewhere). Sessions whose
+    /// source is <see cref="SourceType.WordLive"/> are pushed into Word after every
+    /// WAL entry instead of being written to their file.
+    /// </summary>
+    public WordLiveMirror? LiveMirror { get; set; }
+
+    /// <summary>Outcome of the last push into Word, per session (for tool results).</summary>
+    public PushResult? LastWordPush { get; private set; }
 
     public SyncManager(ISyncStorage sync, ILogger<SyncManager> logger)
     {
@@ -169,6 +181,14 @@ public sealed class SyncManager
     /// </summary>
     public void Save(string tenantId, string sessionId, byte[] data)
     {
+        if (IsWordLive(tenantId, sessionId))
+        {
+            // Word holds the file open: save through Word, after making sure it shows `data`.
+            PushToWord(tenantId, sessionId, data);
+            LiveMirror!.SaveInWord(tenantId, sessionId);
+            return;
+        }
+
         var status = _sync.GetSyncStatusAsync(tenantId, sessionId).GetAwaiter().GetResult();
         if (status is null)
         {
@@ -192,6 +212,11 @@ public sealed class SyncManager
     /// </summary>
     public bool MaybeAutoSave(string tenantId, string sessionId, byte[] data)
     {
+        // Word live mirror: always push, whatever DOCX_AUTO_SAVE says (it is a view,
+        // not a file write). Word holds the file; saving it stays the user's call.
+        if (IsWordLive(tenantId, sessionId))
+            return PushToWord(tenantId, sessionId, data);
+
         if (!_autoSaveEnabled)
             return false;
 
@@ -273,6 +298,8 @@ public sealed class SyncManager
     public byte[]? ReadSourceBytes(string tenantId, string sessionId, string? localSourcePath)
     {
         var status = GetSyncStatus(tenantId, sessionId);
+        if (status?.SourceType == SourceType.WordLive)
+            return LiveMirror?.ReadWordBytes(tenantId, sessionId);
         if (status != null && status.SourceType != SourceType.LocalFile)
             return DownloadFile(tenantId, status.SourceType,
                 status.ConnectionId, status.Path, status.FileId);
@@ -281,5 +308,82 @@ public sealed class SyncManager
             return File.ReadAllBytes(localSourcePath);
 
         return null;
+    }
+
+    // =========================================================================
+    // Word live mirror
+    // =========================================================================
+
+    /// <summary>True when the session is mirrored into Word on this machine.</summary>
+    public bool IsWordLive(string tenantId, string sessionId)
+    {
+        if (LiveMirror is null)
+            return false;
+        try
+        {
+            return GetSyncStatus(tenantId, sessionId)?.SourceType == SourceType.WordLive;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not read sync status for session {SessionId}.", sessionId);
+            return false;
+        }
+    }
+
+    private bool PushToWord(string tenantId, string sessionId, byte[] data)
+    {
+        try
+        {
+            var result = LiveMirror!.Push(tenantId, sessionId, data);
+            LastWordPush = result;
+            if (result.Status != PushStatus.Pushed)
+                return false;
+
+            // Record the sync in the storage server (no file write for WordLive sources).
+            var (success, error, _) = _sync.SyncToSourceAsync(tenantId, sessionId, data).GetAwaiter().GetResult();
+            if (!success)
+                _logger.LogDebug("Recording Word live sync failed for {SessionId}: {Error}", sessionId, error);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastWordPush = new PushResult(PushStatus.NotOpen, Message: ex.Message);
+            _logger.LogWarning(ex, "Push into Word failed for session {SessionId}.", sessionId);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Bind the session to <paramref name="path"/> in Word: the storage server records a
+    /// WordLive source (persisted in the session index, so every process sees it) and the
+    /// file watcher stops, since Word now owns the file.
+    /// </summary>
+    public void BindWordLive(string tenantId, string sessionId, string path)
+    {
+        StopWatch(tenantId, sessionId);
+        var status = _sync.GetSyncStatusAsync(tenantId, sessionId).GetAwaiter().GetResult();
+        var (success, error) = status is null
+            ? _sync.RegisterSourceAsync(tenantId, sessionId, SourceType.WordLive, null, path, null, true)
+                .GetAwaiter().GetResult()
+            : _sync.UpdateSourceAsync(tenantId, sessionId, SourceType.WordLive, null, path, null, true)
+                .GetAwaiter().GetResult();
+        if (!success)
+            throw new InvalidOperationException($"Failed to register the Word live source: {error}");
+    }
+
+    /// <summary>Back to a plain local file source (watched again).</summary>
+    public void UnbindWordLive(string tenantId, string sessionId, string path, bool autoSync)
+    {
+        SetSource(tenantId, sessionId, SourceType.LocalFile, null, path, null, autoSync);
+    }
+
+    /// <summary>
+    /// After external changes were pulled from Word into the session, record that
+    /// state as the mirror baseline so it is not pushed back.
+    /// </summary>
+    public void AfterExternalSync(string tenantId, string sessionId, byte[] sessionBytes)
+    {
+        if (IsWordLive(tenantId, sessionId))
+            LiveMirror!.ResetBaseline(tenantId, sessionId, sessionBytes);
     }
 }
