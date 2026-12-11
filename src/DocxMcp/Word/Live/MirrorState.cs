@@ -20,6 +20,12 @@ public sealed class MirrorState
     /// <summary>Block kinds of the session state last mirrored (to locate blocks in Word).</summary>
     public List<BlockKind> Kinds { get; set; } = [];
 
+    /// <summary>Block shapes (text emptied) of the state last mirrored.</summary>
+    public List<string> Shapes { get; set; } = [];
+
+    /// <summary>Run texts of the simple paragraphs of the state last mirrored (null for other blocks).</summary>
+    public List<List<string>?> RunTexts { get; set; } = [];
+
     /// <summary>Content hash of Word's document right after the last push.</summary>
     public string WordHash { get; set; } = "";
 

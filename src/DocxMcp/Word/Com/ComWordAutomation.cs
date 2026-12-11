@@ -180,6 +180,12 @@ public sealed class ComWordDocument : IWordDocument
         range.Call("Delete");
     });
 
+    public void SetText(WordSpan span, string text) => ComThread.Run(() =>
+    {
+        using var range = Doc.GetObject("Range", span.Start, span.End);
+        range.Set("Text", text);
+    });
+
     public void ReplaceAll(string flatOpc) => ComThread.Run(() =>
     {
         using var content = Doc.GetObject("Content");

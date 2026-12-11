@@ -54,14 +54,15 @@ public class WordLiveMirrorTests : IDisposable
     {
         var word = Bind(Docs.Make("A", "B", "C", "D"));
 
-        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "B changed", "C", "D"));
+        // Not a plain text edit (a bold run appears): the block is replaced.
+        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "RUNS:B | changed", "C", "D"));
 
         Assert.Equal(PushStatus.Pushed, result.Status);
         Assert.Equal("partial", result.Mode);
         Assert.True(result.Verified);
         Assert.Equal(1, word.ReplaceSpanCalls);
         Assert.Equal(0, word.ReplaceAllCalls);
-        Assert.Equal(["A", "B changed", "C", "D"], Docs.Texts(word.CurrentDocx()));
+        Assert.Equal(["A", "B  changed", "C", "D"], Docs.Texts(word.CurrentDocx()));
         Assert.Equal(0, word.OpenUndoRecords);
         // Word's selection moved onto the changed block ("A" is 2 chars wide).
         var (span, focus) = word.Focuses[^1];
@@ -87,6 +88,98 @@ public class WordLiveMirrorTests : IDisposable
         Assert.Equal(["B", "C", "end"], Docs.Texts(word.CurrentDocx()));
 
         Assert.Equal(0, word.ReplaceAllCalls);
+    }
+
+    [Fact]
+    public void Text_only_change_in_one_run_is_set_in_place()
+    {
+        var word = Bind(Docs.Make("A", "RUNS:Hello |world|!"));
+
+        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "RUNS:Hello |there|!"));
+
+        Assert.Equal("text", result.Mode);
+        Assert.True(result.Verified);
+        Assert.Equal(1, word.SetTextCalls);
+        Assert.Equal(0, word.ReplaceSpanCalls);
+        Assert.Equal(["A", "Hello there!"], Docs.Texts(word.CurrentDocx()));
+        // Selection on the new characters: block "A" is 2 chars, then "Hello " (6), "there" (5).
+        Assert.Equal(new WordSpan(8, 13), word.Focuses[^1].Span);
+    }
+
+    [Fact]
+    public void Successive_text_edits_stay_in_place()
+    {
+        var word = Bind(Docs.Make("RUNS:one two three"));
+        Assert.Equal("text", _mirror.Push(Tenant, Session, Docs.Make("RUNS:one 2 three")).Mode);
+        Assert.Equal("text", _mirror.Push(Tenant, Session, Docs.Make("RUNS:one 2 3")).Mode);
+        Assert.Equal(["one 2 3"], Docs.Texts(word.CurrentDocx()));
+        Assert.Equal(0, word.ReplaceSpanCalls);
+    }
+
+    [Fact]
+    public void Formatting_change_is_not_a_text_edit()
+    {
+        var word = Bind(Docs.Make("A", "RUNS:Hello |world"));
+
+        // Same text, different runs/formatting: the paragraph is replaced.
+        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "Hello world"));
+
+        Assert.Equal("partial", result.Mode);
+        Assert.Equal(0, word.SetTextCalls);
+        Assert.Equal(1, word.ReplaceSpanCalls);
+    }
+
+    [Fact]
+    public void Changes_in_two_runs_replace_the_paragraph()
+    {
+        var word = Bind(Docs.Make("RUNS:a|b|c"));
+        var result = _mirror.Push(Tenant, Session, Docs.Make("RUNS:x|b|y"));
+        Assert.Equal("partial", result.Mode);
+        Assert.Equal(0, word.SetTextCalls);
+        Assert.Equal(["xby"], Docs.Texts(word.CurrentDocx()));
+    }
+
+    [Fact]
+    public void Removing_blocks_deletes_them_in_Word()
+    {
+        var word = Bind(Docs.Make("A", "B", "C", "D"));
+
+        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "D"));
+
+        Assert.Equal("partial", result.Mode);
+        Assert.Equal(1, word.DeleteSpanCalls);
+        Assert.Equal(0, word.ReplaceSpanCalls);
+        Assert.Equal(["A", "D"], Docs.Texts(word.CurrentDocx()));
+    }
+
+    [Fact]
+    public void Removing_the_last_block_keeps_the_final_paragraph_mark()
+    {
+        var word = Bind(Docs.Make("A", "B"));
+
+        _mirror.Push(Tenant, Session, Docs.Make("A"));
+
+        // The end of the document is never deleted: "A" is replaced by itself instead.
+        Assert.Equal(0, word.DeleteSpanCalls);
+        Assert.Equal(1, word.ReplaceSpanCalls);
+        Assert.Equal(["A"], Docs.Texts(word.CurrentDocx()));
+    }
+
+    [Theory]
+    [InlineData(new[] { "Hello ", "world" }, new[] { "Hello ", "there" }, 6, 11, "there")]
+    [InlineData(new[] { "abc" }, new[] { "abXc" }, 2, 2, "X")]
+    [InlineData(new[] { "abc" }, new[] { "ac" }, 1, 2, "")]
+    public void TextEdit_finds_the_minimal_character_range(string[] before, string[] after, int start, int end, string text)
+    {
+        Assert.Equal((start, end, text), BodyBlocks.TextEdit(before, after));
+    }
+
+    [Fact]
+    public void TextEdit_rejects_multi_run_changes_and_run_count_changes()
+    {
+        Assert.Null(BodyBlocks.TextEdit(["a", "b"], ["x", "y"]));
+        Assert.Null(BodyBlocks.TextEdit(["a"], ["a", "b"]));
+        Assert.Null(BodyBlocks.TextEdit(["a"], ["a"]));
     }
 
     [Fact]
@@ -145,7 +238,7 @@ public class WordLiveMirrorTests : IDisposable
         var word = Bind(Docs.Make("A", "B", "C"));
         word.AddEmptyParagraphOnPartialInsert = true;
 
-        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "B2", "C"));
+        var result = _mirror.Push(Tenant, Session, Docs.Make("A", "RUNS:B|2", "C"));
 
         Assert.Equal("full", result.Mode);
         Assert.True(result.Verified);
@@ -175,7 +268,7 @@ public class WordLiveMirrorTests : IDisposable
         var other = new WordLiveMirror(_word, new MirrorStateStore(_dir));
         var result = other.Push(Tenant, Session, Docs.Make("A", "B2"));
         Assert.Equal(PushStatus.Pushed, result.Status);
-        Assert.Equal("partial", result.Mode);
+        Assert.Equal("text", result.Mode);
     }
 }
 
