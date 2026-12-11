@@ -1,0 +1,39 @@
+---
+// Task pane of the docx-mcp Word add-in (manifest: /word-addin/manifest.xml).
+// It connects to the local docx-word-bridge and applies docx-mcp edits live.
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>docx-mcp live</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script is:inline src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="/word-addin/icon-32.png" alt="" width="32" height="32" />
+      <h1>docx-mcp live</h1>
+    </header>
+    <p class="doc"><span id="doc">—</span></p>
+    <p id="state" data-state="connecting"><span class="dot"></span><span id="state-text">…</span></p>
+    <ul id="log"></ul>
+    <script>
+      import '../../lib/word-addin/main';
+    </script>
+    <style>
+      body { font-family: 'Segoe UI', system-ui, sans-serif; margin: 12px; color: #1f1f1f; font-size: 13px; }
+      header { display: flex; align-items: center; gap: 8px; }
+      h1 { font-size: 16px; margin: 0; }
+      .doc { font-weight: 600; word-break: break-all; }
+      #state { display: flex; gap: 8px; align-items: flex-start; }
+      .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; margin-top: 4px; background: #c8c8c8; }
+      [data-state='connected'] .dot { background: #107c10; }
+      [data-state='connecting'] .dot { background: #ffb900; }
+      [data-state='disconnected'] .dot, [data-state='unsupported'] .dot, [data-state='unsaved'] .dot { background: #d13438; }
+      #log { list-style: none; padding: 0; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #555; }
+      #log li { padding: 2px 0; border-bottom: 1px solid #eee; }
+    </style>
+  </body>
+</html>
