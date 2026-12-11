@@ -104,6 +104,10 @@ pub struct SessionIndexEntry {
     /// Auto-sync enabled for this session
     #[serde(default = "default_auto_sync")]
     pub auto_sync: bool,
+    /// Type of the registered source. `None` means a local file (the only
+    /// type the local backend knew before this field existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<crate::sync::SourceType>,
     /// When the session was created
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// When the session was last modified
