@@ -7,6 +7,7 @@ members = [
     "crates/docx-storage-cloudflare",
     "crates/docx-storage-gdrive",
     "crates/docx-mcp-sse-proxy",
+    "crates/docx-word-bridge",
 ]
 
 [workspace.package]
