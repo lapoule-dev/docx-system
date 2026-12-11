@@ -1,7 +1,7 @@
-using System.Runtime.Versioning;
 using DocxMcp.ExternalChanges;
 using DocxMcp.Grpc;
 using DocxMcp.Word.Com;
+using DocxMcp.Word.OfficeJs;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -12,21 +12,43 @@ namespace DocxMcp.Word.Live;
 public static class WordLiveSetup
 {
     /// <summary>
-    /// True on Windows unless DOCX_WORD_LIVE=false. The COM layer only starts talking
-    /// to Word when a session is actually mirrored (word_open).
+    /// How docx-mcp drives Word: <c>com</c> (Windows, Word desktop, no add-in) or
+    /// <c>officejs</c> (the docx-mcp add-in + local docx-word-bridge: Windows, Mac,
+    /// Word on the web). DOCX_WORD_BACKEND; default com on Windows, officejs elsewhere.
+    /// </summary>
+    public static string Backend
+    {
+        get
+        {
+            var value = Environment.GetEnvironmentVariable("DOCX_WORD_BACKEND")?.Trim().ToLowerInvariant();
+            return value is "com" or "officejs" ? value : OperatingSystem.IsWindows() ? "com" : "officejs";
+        }
+    }
+
+    /// <summary>
+    /// True unless DOCX_WORD_LIVE=false, on Windows and macOS, or anywhere with
+    /// DOCX_WORD_BACKEND=officejs. Nothing talks to Word until a session is actually
+    /// mirrored (word_open).
     /// </summary>
     public static bool IsAvailable =>
-        OperatingSystem.IsWindows()
-        && !string.Equals(Environment.GetEnvironmentVariable("DOCX_WORD_LIVE"), "false", StringComparison.OrdinalIgnoreCase);
+        !string.Equals(Environment.GetEnvironmentVariable("DOCX_WORD_LIVE"), "false", StringComparison.OrdinalIgnoreCase)
+        && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            || string.Equals(Environment.GetEnvironmentVariable("DOCX_WORD_BACKEND")?.Trim(), "officejs", StringComparison.OrdinalIgnoreCase));
 
-    [SupportedOSPlatform("windows")]
     public static WordLiveMirror CreateMirror(ILoggerFactory? loggerFactory = null)
     {
         var storageRoot = StorageClientOptions.FromEnvironment().GetEffectiveLocalStorageDir();
         return new WordLiveMirror(
-            new ComWordAutomation(),
+            CreateAutomation(),
             new MirrorStateStore(storageRoot),
             loggerFactory?.CreateLogger<WordLiveMirror>());
+    }
+
+    private static IWordAutomation CreateAutomation()
+    {
+        if (Backend == "com" && OperatingSystem.IsWindows())
+            return new ComWordAutomation();
+        return new OfficeJsWordAutomation(new BridgeClient(BridgeSettings.FromEnvironment()));
     }
 
     /// <summary>

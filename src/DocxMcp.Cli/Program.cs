@@ -92,8 +92,8 @@ var syncManager = new SyncManager(syncStorage, NullLogger<SyncManager>.Instance)
 var gate = new ExternalChangeGate(historyStorage);
 var docToolsLogger = NullLogger<DocumentTools>.Instance;
 
-// Live mirror into Microsoft Word (Windows only)
-if (WordLiveSetup.IsAvailable && OperatingSystem.IsWindows())
+// Live mirror into Microsoft Word (COM on Windows, Office.js add-in elsewhere)
+if (WordLiveSetup.IsAvailable)
     syncManager.LiveMirror = WordLiveSetup.CreateMirror();
 
 if (args.Length == 0)
@@ -122,7 +122,7 @@ try
     {
         "open" => CmdOpen(args),
 
-        // Live mirror into Microsoft Word (Windows)
+        // Live mirror into Microsoft Word
         "word" => CmdWord(args),
         "list" => DocumentTools.DocumentList(docToolsLogger, tenant),
         "close" => DocumentTools.DocumentClose(tenant, syncManager, ResolveDocId(Require(args, 1, "doc_id_or_path"))),
@@ -784,7 +784,7 @@ static void PrintUsage()
       diff-files <file1> <file2> [--threshold 0.6] [--format text|json|patch]
                                  Compare two DOCX files on disk
 
-    Live Word mirror (Windows, Microsoft Word desktop):
+    Live Word mirror (Word on Windows via COM, or Windows/Mac via the docx-mcp add-in):
       word open <doc_id|path> [--path P] [--focus scroll|front|none] [--track-changes|--no-track-changes]
                                   Show the session in Word; every later edit is pushed into Word
                                   (and kept in the history) and Word scrolls to it
@@ -812,6 +812,7 @@ static void PrintUsage()
       DOCX_AUTO_SAVE               Auto-save to source file after each edit (default: true)
       DEBUG                        Enable debug logging for sync operations
       DOCX_LAYOUT_BASELINE_RATIO   from-layout: baseline position ratio in exact lines (default: 0.8)
+      DOCX_WORD_BACKEND            Live Word mirror: com | officejs (default: com on Windows, officejs elsewhere)
 
     Sessions persist between invocations and are shared with the MCP server.
     WAL history is preserved automatically; use 'close' to permanently delete a session.
