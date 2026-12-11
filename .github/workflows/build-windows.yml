@@ -1,0 +1,123 @@
+name: Build Windows (x64 + arm64)
+
+# NativeAOT build of the MCP server and CLI for both Windows architectures on
+# every pull request touching the code. Word COM automation (src/DocxMcp/Word)
+# only runs on Windows, so this is where its AOT compilation is proven.
+# The full installer + release pipeline stays in docker-build.yml.
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'crates/**'
+      - 'proto/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'publish.sh'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_VERSION: '10.0.x'
+
+jobs:
+  build:
+    name: Windows ${{ matrix.arch }} (NativeAOT)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rust-target: x86_64-pc-windows-msvc
+          - arch: arm64
+            rust-target: aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        shell: pwsh
+        run: |
+          choco install protoc -y
+          echo "C:\ProgramData\chocolatey\lib\protoc\tools\bin" >> $env:GITHUB_PATH
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-windows-${{ matrix.rust-target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-windows-${{ matrix.rust-target }}-
+
+      - name: Build storage staticlib
+        run: cargo build --release --target ${{ matrix.rust-target }} -p docx-storage-local --lib
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+          dotnet-quality: preview
+
+      - name: Publish MCP server (NativeAOT)
+        shell: pwsh
+        run: |
+          dotnet publish src/DocxMcp/DocxMcp.csproj `
+            --configuration Release `
+            --runtime win-${{ matrix.arch }} `
+            --self-contained true `
+            -p:PublishAot=true `
+            -p:RustStaticLibPath=${{ github.workspace }}/target/${{ matrix.rust-target }}/release/docx_storage_local.lib `
+            --output dist/windows-${{ matrix.arch }}
+
+      - name: Publish CLI (NativeAOT)
+        shell: pwsh
+        run: |
+          dotnet publish src/DocxMcp.Cli/DocxMcp.Cli.csproj `
+            --configuration Release `
+            --runtime win-${{ matrix.arch }} `
+            --self-contained true `
+            -p:PublishAot=true `
+            -p:RustStaticLibPath=${{ github.workspace }}/target/${{ matrix.rust-target }}/release/docx_storage_local.lib `
+            --output dist/windows-${{ matrix.arch }}
+
+      - name: Check binaries
+        shell: pwsh
+        run: |
+          foreach ($exe in 'docx-mcp.exe', 'docx-cli.exe') {
+            $path = "dist/windows-${{ matrix.arch }}/$exe"
+            if (-not (Test-Path $path)) { throw "$exe missing" }
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+            $expected = if ('${{ matrix.arch }}' -eq 'x64') { 0x8664 } else { 0xAA64 }
+            if ($machine -ne $expected) { throw "$exe has machine 0x{0:X4}, expected 0x{1:X4}" -f $machine, $expected }
+            Write-Host ("{0}: {1:N1} MB, machine 0x{2:X4}" -f $exe, ($bytes.Length / 1MB), $machine)
+          }
+
+      - name: Smoke test (x64 only, runs natively)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $out = & dist/windows-x64/docx-cli.exe --help 2>&1
+          if ($LASTEXITCODE -ne 0) { $out; throw "docx-cli --help failed" }
+          $out | Select-Object -First 5
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: docx-windows-${{ matrix.arch }}
+          path: dist/windows-${{ matrix.arch }}/*.exe
+          retention-days: 7
