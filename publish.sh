@@ -138,31 +138,34 @@ build_rust_binary() {
         *) current_target="" ;;
     esac
 
-    local binary_name="docx-storage-local"
-    [[ "$name" == windows-* ]] && binary_name="docx-storage-local.exe"
+    local package
+    for package in docx-storage-local docx-word-bridge; do
+        local binary_name="$package"
+        [[ "$name" == windows-* ]] && binary_name="$package.exe"
 
-    if [[ "$rust_target" == "$current_target" ]]; then
-        echo "    Building Rust storage binary (native)..."
-        cargo build --release --package docx-storage-local
-        cp "target/release/$binary_name" "$out/" 2>/dev/null || \
-            cp "target/release/docx-storage-local" "$out/$binary_name"
-    else
-        if rustup target list --installed | grep -q "$rust_target"; then
-            echo "    Building Rust storage binary (cross: $rust_target)..."
-            cargo build --release --package docx-storage-local --target "$rust_target"
-            cp "target/$rust_target/release/$binary_name" "$out/" 2>/dev/null || \
-                cp "target/$rust_target/release/docx-storage-local" "$out/$binary_name"
+        if [[ "$rust_target" == "$current_target" ]]; then
+            echo "    Building $package (native)..."
+            cargo build --release --package "$package"
+            cp "target/release/$binary_name" "$out/" 2>/dev/null || \
+                cp "target/release/$package" "$out/$binary_name"
         else
-            echo "    SKIP: Rust binary target $rust_target not installed"
-            return 0
+            if rustup target list --installed | grep -q "$rust_target"; then
+                echo "    Building $package (cross: $rust_target)..."
+                cargo build --release --package "$package" --target "$rust_target"
+                cp "target/$rust_target/release/$binary_name" "$out/" 2>/dev/null || \
+                    cp "target/$rust_target/release/$package" "$out/$binary_name"
+            else
+                echo "    SKIP: Rust binary target $rust_target not installed"
+                return 0
+            fi
         fi
-    fi
 
-    if [[ -f "$out/$binary_name" ]]; then
-        local size
-        size=$(du -sh "$out/$binary_name" | cut -f1)
-        echo "    Built: $out/$binary_name ($size)"
-    fi
+        if [[ -f "$out/$binary_name" ]]; then
+            local size
+            size=$(du -sh "$out/$binary_name" | cut -f1)
+            echo "    Built: $out/$binary_name ($size)"
+        fi
+    done
 }
 
 publish_target() {
@@ -204,7 +207,7 @@ publish_target() {
     publish_project "$CLI_PROJECT" "docx-cli" "$rid" "$out" "$abs_rust_lib_path"
 
     # 3. (Optional) Build standalone Rust binary for remote server use
-    echo "==> Publishing docx-storage-local binary ($name) [standalone]..."
+    echo "==> Publishing docx-storage-local + docx-word-bridge binaries ($name) [standalone]..."
     build_rust_binary "$name" "$out"
 }
 

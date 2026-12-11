@@ -76,15 +76,17 @@ Implemented by `HistoryStorageClient` and `SyncStorageClient`.
 
 The Rust storage server binary (`dist/{platform}/docx-storage-local`) is auto-launched by `GrpcLauncher` via Unix socket. **After modifying Rust code, rebuild and copy**: `cargo build --release -p docx-storage-local && cp target/release/docx-storage-local dist/macos-arm64/`
 
-### Live Word Mirror (`src/DocxMcp/Word/`, Windows only)
+### Live Word Mirror (`src/DocxMcp/Word/`)
 
-`word_open` / `docx-cli word open` shows a session in the user's running Microsoft Word and pushes every later edit into it.
+`word_open` / `docx-cli word open` shows a session in the user's running Microsoft Word and pushes every later edit into it. Two backends (`DOCX_WORD_BACKEND`): `com` (default on Windows) and `officejs` (default elsewhere).
 
 - **COM layer** (`Word/Com/`): late-bound `IDispatch` through vtable function pointers (NativeAOT-safe: no built-in COM interop, no `dynamic`, no PIA), all calls on one MTA thread (`ComThread`), retries while Word rejects calls.
 - **Backends**: `IWordDocument` addresses top-level blocks (paragraphs, tables), not character positions, so the same mirror can drive Word through COM or Office.js; the COM backend measures character spans internally.
 - **Mirror** (`Word/Live/WordLiveMirror`): the session + WAL stay the source of truth. After each WAL entry, `SyncManager.MaybeAutoSave` pushes into Word: smallest changed run of top-level blocks → `Range.InsertXML` in one Word undo record, then Word selects/scrolls to it; falls back to replacing the whole story if Word's structure diverged or the result does not read back. Fidelity paths first: a text-only change inside one run of a plain paragraph (e.g. `replace_text`) is applied with `Range.Text` on just those characters (Word keeps its formatting; with Track Changes on, the revision is word-level), and removed blocks are deleted with `Range.Delete`.
 - **Binding**: stored by the Rust storage server as a `WordLive` source (`SourceType::WordLive`, persisted in the index; `sync_to_source` records status but never writes the file Word holds). Push baseline in `{storage}/word-live/{tenant}/{session}.json`, shared by the MCP server and every CLI process.
 - **Edits made in Word** become pending external changes (`WordLivePoller` in the stdio server, a check before each CLI command) and enter the WAL through `sync_external_changes`; `SyncManager.AfterExternalSync` then resets the baseline so they are not pushed back.
+- **Office.js backend** (`Word/OfficeJs/`): docx-mcp → `docx-word-bridge` (Rust crate `crates/docx-word-bridge`, WSS relay on `127.0.0.1:47120`) → task pane add-in (`website/src/lib/word-addin/`, served at `https://docx.lapoule.dev/word-addin/`, manifest `/word-addin/manifest.xml`) → Word JS API. `/client` needs the bearer token from `{bridge dir}/token`; `/addin` only accepts Origin `https://docx.lapoule.dev`. Calls are routed by document path/URL. `BridgeClient` starts the bridge when it is not running and trusts its local CA (`ca.pem`). One-time per machine: `docx-word-bridge cert install` (localhost certificate trusted by the browser engine Word uses). Office.js has no character addressing (`trySetText` → block replacement) nor undo grouping, and cannot open a file by path (the OS opens it; the user opens the pane: Home › docx-mcp › Live mirror).
+- Bridge env: `DOCX_WORD_BRIDGE_DIR` (default `<LocalApplicationData>/docx-mcp/word-bridge`), `DOCX_WORD_BRIDGE_PORT`, `DOCX_WORD_BRIDGE_URL` (e.g. `ws://127.0.0.1:47120` with `serve --insecure`), `DOCX_WORD_BRIDGE_PATH`. Add-in unit tests: `cd website && npm run test:word-addin`.
 - Tests use a fake Word (`tests/DocxMcp.Tests/Word/FakeWord.cs`); the COM layer itself can only be exercised on Windows with Word installed.
 
 ### Typed Path System (`src/DocxMcp/Paths/`)
@@ -138,7 +140,8 @@ public sealed class SomeTools
 | `STORAGE_GRPC_URL` | _(unset)_ | Remote gRPC URL for history storage (enables dual-server mode) |
 | `SYNC_GRPC_URL` | _(unset)_ | Remote gRPC URL for sync/watch (e.g. `http://gdrive:50052`). Falls back to `STORAGE_GRPC_URL` if unset |
 | `DOCX_LAYOUT_BASELINE_RATIO` | `0.8` | `from-layout` / `document_from_layout`: baseline position inside exact-height lines (see `docs/layout-to-docx.md`) |
-| `DOCX_WORD_LIVE` | `true` (Windows) | Set `false` to disable the live Word mirror (`word_*` tools, `docx-cli word ...`) |
+| `DOCX_WORD_LIVE` | `true` (Windows, macOS) | Set `false` to disable the live Word mirror (`word_*` tools, `docx-cli word ...`) |
+| `DOCX_WORD_BACKEND` | `com` on Windows, `officejs` elsewhere | Live Word mirror backend (`officejs` = add-in + `docx-word-bridge`) |
 
 ### Docker Compose Deployment
 

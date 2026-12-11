@@ -102,7 +102,7 @@ else
         .WithTools<ExternalChangeTools>()
         .WithTools<ConnectionTools>();
 
-    // Live mirror into Microsoft Word (Windows, local server only)
+    // Live mirror into Microsoft Word (COM on Windows, Office.js add-in elsewhere; local server only)
     if (WordLiveSetup.IsAvailable)
     {
         stdioMcp.WithTools<WordLiveTools>();
@@ -110,7 +110,7 @@ else
     }
 
     var host = builder.Build();
-    if (WordLiveSetup.IsAvailable && OperatingSystem.IsWindows())
+    if (WordLiveSetup.IsAvailable)
     {
         host.Services.GetRequiredService<SyncManager>().LiveMirror =
             WordLiveSetup.CreateMirror(host.Services.GetService<ILoggerFactory>());

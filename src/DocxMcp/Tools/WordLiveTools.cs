@@ -11,8 +11,8 @@ using DocxMcp.Word.Live;
 namespace DocxMcp.Tools;
 
 /// <summary>
-/// Live mirror of a session into Microsoft Word (Windows, Word desktop).
-/// Registered only on Windows.
+/// Live mirror of a session into Microsoft Word: COM on Windows, or the docx-mcp
+/// Office.js add-in + docx-word-bridge (Windows, Mac). Registered where available.
 /// </summary>
 [McpServerToolType]
 public sealed class WordLiveTools
@@ -20,7 +20,7 @@ public sealed class WordLiveTools
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     [McpServerTool(Name = "word_open"), Description(
-        "Show a document session live in Microsoft Word (Windows only). Opens the file in Word " +
+        "Show a document session live in Microsoft Word (desktop, local server). Opens the file in Word " +
         "(or finds it if already open) and makes Word display the session. From then on every edit " +
         "(patches, styles, comments, undo/redo...) is pushed into Word right away, recorded in the " +
         "edit history as usual, and Word scrolls to the change. Edits the user makes in Word show up " +
@@ -169,7 +169,7 @@ public sealed class WordLiveTools
 
     private static WordLiveMirror RequireMirror(SyncManager sync) =>
         sync.LiveMirror ?? throw new McpException(
-            "Live Word mirroring needs Windows with Microsoft Word (desktop) and the local stdio server.");
+            "Live Word mirroring needs Microsoft Word on this machine (Windows, or Mac with the docx-mcp add-in) and the local stdio server.");
 
     internal static DocxMcp.Word.WordFocus ParseFocus(string? focus) => (focus ?? "scroll").Trim().ToLowerInvariant() switch
     {
