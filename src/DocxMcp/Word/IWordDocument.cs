@@ -50,6 +50,12 @@ public interface IWordDocument : IDisposable
     /// <summary>Delete the span.</summary>
     void DeleteSpan(WordSpan span);
 
+    /// <summary>
+    /// Replace the characters of the span with plain text (Range.Text): Word keeps the
+    /// formatting in place and, with Track Changes on, records a word-level revision.
+    /// </summary>
+    void SetText(WordSpan span, string text);
+
     /// <summary>Replace the whole main story with a Flat OPC package.</summary>
     void ReplaceAll(string flatOpc);
 

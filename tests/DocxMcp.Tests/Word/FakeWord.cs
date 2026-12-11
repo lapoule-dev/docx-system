@@ -34,6 +34,21 @@ internal static class Docs
                 row.Append(new TableCell(new Paragraph(new Run(new Text(cell)))));
             return new Table(new TableProperties(), row);
         }
+        if (spec.StartsWith("RUNS:", StringComparison.Ordinal))
+        {
+            // Odd runs are bold: "RUNS:Hello |world|!" → "Hello " + bold "world" + "!".
+            var p = new Paragraph();
+            var parts = spec["RUNS:".Length..].Split('|');
+            for (var i = 0; i < parts.Length; i++)
+            {
+                var run = new Run();
+                if (i % 2 == 1)
+                    run.Append(new RunProperties(new Bold()));
+                run.Append(new Text(parts[i]) { Space = SpaceProcessingModeValues.Preserve });
+                p.Append(run);
+            }
+            return p;
+        }
         return new Paragraph(new Run(new Text(spec) { Space = SpaceProcessingModeValues.Preserve }));
     }
 
@@ -58,6 +73,7 @@ internal sealed class FakeWordDocument : IWordDocument
     public int ReplaceSpanCalls { get; private set; }
     public int DeleteSpanCalls { get; private set; }
     public int ReplaceAllCalls { get; private set; }
+    public int SetTextCalls { get; private set; }
     public List<(WordSpan Span, WordFocus Focus)> Focuses { get; } = [];
     public int OpenUndoRecords { get; private set; }
     public int UndoRecords { get; private set; }
@@ -123,6 +139,35 @@ internal sealed class FakeWordDocument : IWordDocument
         DeleteSpanCalls++;
         var (first, last) = BlocksIn(span);
         _blocks.RemoveRange(first, last - first + 1);
+    }
+
+    public void SetText(WordSpan span, string text)
+    {
+        SetTextCalls++;
+        var pos = 0;
+        foreach (var block in _blocks)
+        {
+            var end = pos + block.InnerText.Length + 1;
+            if (span.Start >= pos && span.End < end)
+            {
+                var local = span.Start - pos;
+                var localEnd = span.End - pos;
+                var at = 0;
+                foreach (var t in block.Descendants<Text>())
+                {
+                    var len = t.Text.Length;
+                    if (local >= at && localEnd <= at + len)
+                    {
+                        t.Text = t.Text[..(local - at)] + text + t.Text[(localEnd - at)..];
+                        return;
+                    }
+                    at += len;
+                }
+                throw new InvalidOperationException("Span crosses runs.");
+            }
+            pos = end;
+        }
+        throw new InvalidOperationException($"No block holds [{span.Start},{span.End}).");
     }
 
     public void ReplaceAll(string flatOpc)

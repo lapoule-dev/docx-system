@@ -78,15 +78,15 @@ public sealed class WordLiveMirror
         }
 
         var blocks = BodyBlocks.FromBytes(sessionBytes);
-        _store.Save(tenantId, sessionId, new MirrorState
+        var state = new MirrorState
         {
             DocumentPath = doc.FullName,
-            Fingerprints = blocks.Select(b => b.Fingerprint).ToList(),
-            Kinds = blocks.Select(b => b.Kind).ToList(),
             WordHash = ContentHasher.ComputeContentHash(wordBytes),
             Focus = focus,
             LastMessage = replaced ? "Session loaded into Word." : "Word already showed the session.",
-        });
+        };
+        Remember(state, blocks);
+        _store.Save(tenantId, sessionId, state);
 
         TryFocus(doc, new WordSpan(0, 0), focus);
         return new BindResult(doc.FullName, replaced, blocks.Count);
@@ -118,21 +118,38 @@ public sealed class WordLiveMirror
         if (window is null)
             return new PushResult(PushStatus.NoChange);
 
-        var w = window.Value.Widen(state.Fingerprints.Count);
+        var raw = window.Value;
+        var w = raw.Widen(state.Fingerprints.Count);
         string mode;
         byte[] after;
+        WordSpan? focusSpan = null;
         doc.BeginUndoRecord(UndoName);
         try
         {
-            mode = TryPartial(doc, state, sessionBytes, w) ? "partial" : "full";
+            if (TryTextEdit(doc, state, blocks, raw, out var textSpan))
+            {
+                mode = "text";
+                focusSpan = textSpan;
+            }
+            else if (TryDelete(doc, state, raw, out var deleteSpan))
+            {
+                mode = "partial";
+                focusSpan = deleteSpan;
+            }
+            else
+            {
+                mode = TryPartial(doc, state, sessionBytes, w) ? "partial" : "full";
+            }
+
             after = FlatOpc.ToDocx(doc.ReadFlatOpc());
-            if (mode == "partial" && !SameText(after, blocks))
+            if (mode != "full" && !SameText(after, blocks))
             {
                 _logger.LogInformation("Partial push of session {SessionId} did not read back as expected; replacing the whole document.", sessionId);
                 mode = "full";
             }
             if (mode == "full")
             {
+                focusSpan = null;
                 doc.ReplaceAll(FlatOpc.FromDocx(sessionBytes));
                 after = FlatOpc.ToDocx(doc.ReadFlatOpc());
             }
@@ -143,12 +160,14 @@ public sealed class WordLiveMirror
         }
 
         var verified = SameText(after, blocks);
-        state.Fingerprints = blocks.Select(b => b.Fingerprint).ToList();
-        state.Kinds = blocks.Select(b => b.Kind).ToList();
+        Remember(state, blocks);
         state.WordHash = ContentHasher.ComputeContentHash(after);
         state.Diverged = false;
 
-        FocusOnWindow(doc, state, w);
+        if (focusSpan is { } span)
+            TryFocus(doc, span, state.Focus);
+        else
+            FocusOnWindow(doc, state, w);
 
         return Record(tenantId, sessionId, state, new PushResult(PushStatus.Pushed, mode, verified,
             verified ? null : "Word shows the change, but its text differs slightly from the session (Word normalization)."));
@@ -187,9 +206,7 @@ public sealed class WordLiveMirror
         if (state is null)
             return;
         using var doc = _word.Attach(state.DocumentPath, openIfNeeded: false);
-        var blocks = BodyBlocks.FromBytes(sessionBytes);
-        state.Fingerprints = blocks.Select(b => b.Fingerprint).ToList();
-        state.Kinds = blocks.Select(b => b.Kind).ToList();
+        Remember(state, BodyBlocks.FromBytes(sessionBytes));
         if (doc is not null)
             state.WordHash = ContentHasher.ComputeContentHash(FlatOpc.ToDocx(doc.ReadFlatOpc()));
         state.Diverged = false;
@@ -218,6 +235,78 @@ public sealed class WordLiveMirror
     public void Unbind(string tenantId, string sessionId) => _store.Delete(tenantId, sessionId);
 
     // ── internals ──
+
+    private static void Remember(MirrorState state, IReadOnlyList<BodyBlock> blocks)
+    {
+        state.Fingerprints = blocks.Select(b => b.Fingerprint).ToList();
+        state.Kinds = blocks.Select(b => b.Kind).ToList();
+        state.Shapes = blocks.Select(b => b.Shape).ToList();
+        state.RunTexts = blocks.Select(b => b.RunTexts?.ToList()).ToList();
+    }
+
+    /// <summary>
+    /// Only the text of one run of one plain paragraph changed (typically replace_text):
+    /// set just those characters through Range.Text. Word keeps its own formatting and,
+    /// with Track Changes on, records a word-level revision instead of a whole paragraph.
+    /// </summary>
+    private bool TryTextEdit(IWordDocument doc, MirrorState state, IReadOnlyList<BodyBlock> blocks,
+        ChangeWindow w, out WordSpan span)
+    {
+        span = default;
+        var i = w.Start;
+        if (w.BeforeEnd != i + 1 || w.AfterEnd != i + 1)
+            return false;
+        if (state.Shapes.Count != state.Kinds.Count || state.RunTexts.Count != state.Kinds.Count)
+            return false; // baseline written before shapes were recorded
+        if (state.Kinds[i] != BlockKind.Paragraph || blocks[i].Kind != BlockKind.Paragraph)
+            return false;
+        if (state.Shapes[i] != blocks[i].Shape || state.RunTexts[i] is not { } oldRuns || blocks[i].RunTexts is not { } newRuns)
+            return false;
+        if (BodyBlocks.TextEdit(oldRuns, newRuns) is not { } edit)
+            return false;
+        if (state.Kinds.Take(i + 1).Any(k => k == BlockKind.Other))
+            return false;
+
+        try
+        {
+            var spans = doc.GetBlockSpans(state.Kinds.Take(i + 1).ToList());
+            var origin = spans[i].Start;
+            doc.SetText(new WordSpan(origin + edit.Start, origin + edit.End), edit.Text);
+            span = new WordSpan(origin + edit.Start, origin + edit.Start + edit.Text.Length);
+            return true;
+        }
+        catch (WordMirrorDivergedException ex)
+        {
+            _logger.LogInformation("Word structure diverged ({Reason}); not editing text in place.", ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Blocks removed and nothing added, not at the end of the document: delete the
+    /// range in Word (a real deletion, also as a tracked change).
+    /// </summary>
+    private bool TryDelete(IWordDocument doc, MirrorState state, ChangeWindow w, out WordSpan span)
+    {
+        span = default;
+        if (!w.AfterEmpty || w.BeforeEmpty || w.BeforeEnd >= state.Kinds.Count)
+            return false;
+        if (state.Kinds.Take(w.BeforeEnd).Any(k => k == BlockKind.Other))
+            return false;
+        try
+        {
+            var spans = doc.GetBlockSpans(state.Kinds.Take(w.BeforeEnd).ToList());
+            var start = spans[w.Start].Start;
+            doc.DeleteSpan(new WordSpan(start, spans[w.BeforeEnd - 1].End));
+            span = new WordSpan(start, start);
+            return true;
+        }
+        catch (WordMirrorDivergedException ex)
+        {
+            _logger.LogInformation("Word structure diverged ({Reason}); not deleting in place.", ex.Message);
+            return false;
+        }
+    }
 
     private bool TryPartial(IWordDocument doc, MirrorState state, byte[] sessionBytes, ChangeWindow w)
     {
