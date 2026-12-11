@@ -79,3 +79,6 @@ public interface IWordAutomation
     /// </summary>
     IWordDocument? Attach(string path, bool openIfNeeded);
 }
+
+/// <summary>Word's document no longer matches the expected block structure.</summary>
+public sealed class WordMirrorDivergedException(string message) : Exception(message);

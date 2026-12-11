@@ -160,7 +160,11 @@ public sealed class ExternalChangeTools
             if (syncResult.Success && syncResult.HasChanges)
             {
                 var session = tenant.Sessions.Get(doc_id);
-                sync.MaybeAutoSave(tenant.TenantId, doc_id, session.ToBytes());
+                var bytes = session.ToBytes();
+                // Changes pulled from Word are already in Word: record them as the
+                // mirror baseline so the auto-save below does not push them back.
+                sync.AfterExternalSync(tenant.TenantId, doc_id, bytes);
+                sync.MaybeAutoSave(tenant.TenantId, doc_id, bytes);
             }
 
             return result.ToJsonString(JsonOptions);

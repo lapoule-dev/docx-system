@@ -8,6 +8,7 @@ using DocxMcp;
 using DocxMcp.ExternalChanges;
 using DocxMcp.Grpc;
 using DocxMcp.Tools;
+using DocxMcp.Word.Live;
 
 var transport = Environment.GetEnvironmentVariable("MCP_TRANSPORT") ?? "stdio";
 
@@ -81,7 +82,7 @@ else
     builder.Services.AddSingleton<SessionManager>();
     builder.Services.AddScoped<TenantScope>();
 
-    builder.Services
+    var stdioMcp = builder.Services
         .AddMcpServer(ConfigureMcpServer)
         .WithStdioServerTransport()
         .WithTools<DocumentTools>()
@@ -101,7 +102,21 @@ else
         .WithTools<ExternalChangeTools>()
         .WithTools<ConnectionTools>();
 
-    await builder.Build().RunAsync();
+    // Live mirror into Microsoft Word (Windows, local server only)
+    if (WordLiveSetup.IsAvailable)
+    {
+        stdioMcp.WithTools<WordLiveTools>();
+        builder.Services.AddHostedService<WordLivePoller>();
+    }
+
+    var host = builder.Build();
+    if (WordLiveSetup.IsAvailable && OperatingSystem.IsWindows())
+    {
+        host.Services.GetRequiredService<SyncManager>().LiveMirror =
+            WordLiveSetup.CreateMirror(host.Services.GetService<ILoggerFactory>());
+    }
+
+    await host.RunAsync();
 }
 
 // ─── Shared helpers ───

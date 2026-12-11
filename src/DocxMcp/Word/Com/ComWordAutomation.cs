@@ -256,6 +256,3 @@ public sealed class ComWordDocument : IWordDocument
         });
     }
 }
-
-/// <summary>Word's document no longer matches the expected block structure.</summary>
-public sealed class WordMirrorDivergedException(string message) : Exception(message);
