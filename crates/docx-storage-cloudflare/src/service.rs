@@ -296,6 +296,7 @@ impl StorageService for StorageServiceImpl {
                             Some(entry.source_path.clone())
                         },
                         auto_sync: true,
+                        source_type: None,
                         created_at: chrono::DateTime::from_timestamp(entry.created_at_unix, 0)
                             .unwrap_or_else(chrono::Utc::now),
                         last_modified_at: chrono::DateTime::from_timestamp(

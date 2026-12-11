@@ -39,6 +39,7 @@ impl SourceSyncServiceImpl {
             4 => SourceType::S3,
             5 => SourceType::R2,
             6 => SourceType::GoogleDrive,
+            7 => SourceType::WordLive,
             _ => SourceType::LocalFile, // Default
         }
     }
@@ -62,6 +63,7 @@ impl SourceSyncServiceImpl {
             SourceType::S3 => 4,
             SourceType::R2 => 5,
             SourceType::GoogleDrive => 6,
+            SourceType::WordLive => 7,
         }
     }
 

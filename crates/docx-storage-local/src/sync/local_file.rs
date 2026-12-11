@@ -64,6 +64,25 @@ impl LocalFileSyncBackend {
     }
 }
 
+/// Source types the local backend accepts.
+///
+/// `WordLive` binds a session to a document open in a running Microsoft Word
+/// instance. The binding (path + type) is persisted in the index like a local
+/// file, but `sync_to_source` never writes the file: Word holds it open and the
+/// client pushes changes through COM. Only the sync status is recorded.
+fn is_supported_source_type(source_type: SourceType) -> bool {
+    matches!(source_type, SourceType::LocalFile | SourceType::WordLive)
+}
+
+/// Value persisted in the index for a source type. `None` keeps the index
+/// unchanged for plain local files (backward compatible).
+fn stored_source_type(source_type: SourceType) -> Option<SourceType> {
+    match source_type {
+        SourceType::LocalFile => None,
+        other => Some(other),
+    }
+}
+
 #[async_trait]
 impl SyncBackend for LocalFileSyncBackend {
     #[instrument(skip(self), level = "debug")]
@@ -75,9 +94,9 @@ impl SyncBackend for LocalFileSyncBackend {
         auto_sync: bool,
     ) -> Result<(), StorageError> {
         // Validate source type
-        if source.source_type != SourceType::LocalFile {
+        if !is_supported_source_type(source.source_type) {
             return Err(StorageError::Sync(format!(
-                "LocalFileSyncBackend only supports LocalFile sources, got {:?}",
+                "LocalFileSyncBackend only supports LocalFile and WordLive sources, got {:?}",
                 source.source_type
             )));
         }
@@ -88,6 +107,7 @@ impl SyncBackend for LocalFileSyncBackend {
         let now = chrono::Utc::now();
         if let Some(entry) = index.get_mut(session_id) {
             entry.source_path = Some(source.path.clone());
+            entry.source_type = stored_source_type(source.source_type);
             entry.auto_sync = auto_sync;
             entry.last_modified_at = now;
         } else {
@@ -98,6 +118,7 @@ impl SyncBackend for LocalFileSyncBackend {
                 id: session_id.to_string(),
                 source_path: Some(source.path.clone()),
                 auto_sync,
+                source_type: stored_source_type(source.source_type),
                 created_at: now,
                 last_modified_at: now,
                 docx_file: None,
@@ -134,6 +155,7 @@ impl SyncBackend for LocalFileSyncBackend {
 
         if let Some(entry) = index.get_mut(session_id) {
             entry.source_path = None;
+            entry.source_type = None;
             entry.auto_sync = false;
             entry.last_modified_at = chrono::Utc::now();
             self.storage.save_index(tenant_id, &index).await?;
@@ -179,12 +201,13 @@ impl SyncBackend for LocalFileSyncBackend {
 
         // Update source if provided
         if let Some(new_source) = source {
-            if new_source.source_type != SourceType::LocalFile {
+            if !is_supported_source_type(new_source.source_type) {
                 return Err(StorageError::Sync(format!(
-                    "LocalFileSyncBackend only supports LocalFile sources, got {:?}",
+                    "LocalFileSyncBackend only supports LocalFile and WordLive sources, got {:?}",
                     new_source.source_type
                 )));
             }
+            entry.source_type = stored_source_type(new_source.source_type);
             debug!(
                 "Updating source path for tenant {} session {}: {:?} -> {}",
                 tenant_id, session_id, entry.source_path, new_source.path
@@ -230,6 +253,24 @@ impl SyncBackend for LocalFileSyncBackend {
                 tenant_id, session_id
             ))
         })?;
+
+        // Word live mirror: the client has already pushed the change into Word
+        // through COM, and Word holds the file open. Record the sync only.
+        if entry.source_type == Some(SourceType::WordLive) {
+            let synced_at = chrono::Utc::now().timestamp();
+            let key = Self::key(tenant_id, session_id);
+            let mut state = self.transient.entry(key).or_default();
+            state.last_synced_at = Some(synced_at);
+            state.has_pending_changes = false;
+            state.last_error = None;
+            debug!(
+                "Recorded Word live sync ({} bytes) for tenant {} session {}",
+                data.len(),
+                tenant_id,
+                session_id
+            );
+            return Ok(synced_at);
+        }
 
         let file_path = PathBuf::from(source_path);
 
@@ -312,7 +353,7 @@ impl SyncBackend for LocalFileSyncBackend {
         Ok(Some(SyncStatus {
             session_id: session_id.to_string(),
             source: SourceDescriptor {
-                source_type: SourceType::LocalFile,
+                source_type: entry.source_type.unwrap_or(SourceType::LocalFile),
                 connection_id: None,
                 path: source_path.clone(),
                 file_id: None,
@@ -337,7 +378,7 @@ impl SyncBackend for LocalFileSyncBackend {
                 results.push(SyncStatus {
                     session_id: entry.id.clone(),
                     source: SourceDescriptor {
-                        source_type: SourceType::LocalFile,
+                        source_type: entry.source_type.unwrap_or(SourceType::LocalFile),
                         connection_id: None,
                         path: source_path.clone(),
                         file_id: None,
@@ -418,6 +459,7 @@ mod tests {
             id: session.to_string(),
             source_path: None,
             auto_sync: false,
+            source_type: None,
             created_at: chrono::Utc::now(),
             last_modified_at: chrono::Utc::now(),
             docx_file: None,
@@ -698,5 +740,95 @@ mod tests {
         let result = backend.update_source(tenant, session, None, Some(true)).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No source registered"));
+    }
+
+    #[tokio::test]
+    async fn test_word_live_records_sync_without_writing() {
+        let (backend, _storage_dir, output_dir) = setup().await;
+        let tenant = "test-tenant";
+        let session = "test-session";
+        let file_path = output_dir.path().join("open-in-word.docx");
+        tokio::fs::write(&file_path, b"original").await.unwrap();
+
+        create_session(&backend, tenant, session).await;
+
+        let source = SourceDescriptor {
+            source_type: SourceType::WordLive,
+            connection_id: None,
+            path: file_path.to_string_lossy().to_string(),
+            file_id: None,
+        };
+        backend
+            .register_source(tenant, session, source, true)
+            .await
+            .unwrap();
+
+        let synced_at = backend
+            .sync_to_source(tenant, session, b"PK\x03\x04new content")
+            .await
+            .unwrap();
+        assert!(synced_at > 0);
+
+        // Word holds the file: the backend must not touch it.
+        let content = tokio::fs::read(&file_path).await.unwrap();
+        assert_eq!(content, b"original");
+
+        let status = backend.get_sync_status(tenant, session).await.unwrap().unwrap();
+        assert_eq!(status.source.source_type, SourceType::WordLive);
+        assert_eq!(status.last_synced_at, Some(synced_at));
+
+        let listed = backend.list_sources(tenant).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].source.source_type, SourceType::WordLive);
+    }
+
+    #[tokio::test]
+    async fn test_word_live_type_persists_and_reverts_to_local() {
+        let (backend, storage_dir, output_dir) = setup().await;
+        let tenant = "test-tenant";
+        let session = "test-session";
+        let path = output_dir.path().join("doc.docx").to_string_lossy().to_string();
+
+        create_session(&backend, tenant, session).await;
+        backend
+            .register_source(
+                tenant,
+                session,
+                SourceDescriptor {
+                    source_type: SourceType::WordLive,
+                    connection_id: None,
+                    path: path.clone(),
+                    file_id: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        // A fresh backend over the same storage (another CLI process) sees the binding.
+        let other = LocalFileSyncBackend::new(Arc::new(LocalStorage::new(storage_dir.path())));
+        let status = other.get_sync_status(tenant, session).await.unwrap().unwrap();
+        assert_eq!(status.source.source_type, SourceType::WordLive);
+        assert_eq!(status.source.path, path);
+
+        // Re-registering as a local file clears the stored type.
+        other
+            .register_source(
+                tenant,
+                session,
+                SourceDescriptor {
+                    source_type: SourceType::LocalFile,
+                    connection_id: None,
+                    path: path.clone(),
+                    file_id: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let status = other.get_sync_status(tenant, session).await.unwrap().unwrap();
+        assert_eq!(status.source.source_type, SourceType::LocalFile);
+        let index = other.storage.load_index(tenant).await.unwrap().unwrap();
+        assert_eq!(index.get(session).unwrap().source_type, None);
     }
 }
