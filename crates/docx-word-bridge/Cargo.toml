@@ -1,0 +1,37 @@
+[package]
+name = "docx-word-bridge"
+description = "Local WebSocket bridge between docx-mcp (MCP server / CLI) and the Office.js Word add-in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["ws"] }
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dirs = "6"
+rand = "0.8"
+hex.workspace = true
+time = "0.3"
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+tempfile.workspace = true
+
+[[bin]]
+name = "docx-word-bridge"
+path = "src/main.rs"
+
+[lints]
+workspace = true
