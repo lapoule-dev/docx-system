@@ -13,6 +13,9 @@ pub enum SourceType {
     S3,
     R2,
     GoogleDrive,
+    /// Live mirror into a running Microsoft Word instance (Windows, COM).
+    /// The client pushes changes; the storage layer never writes the file.
+    WordLive,
 }
 
 impl Default for SourceType {

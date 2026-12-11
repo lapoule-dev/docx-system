@@ -334,6 +334,11 @@ enum SourceType {
   SOURCE_TYPE_ONEDRIVE = 3;
   reserved 4, 5;                    // Formerly S3, R2 (never activated)
   SOURCE_TYPE_GOOGLE_DRIVE = 6;
+  // Live mirror into a running Microsoft Word instance (Windows, COM).
+  // `path` is the document's full path as Word reports it (Document.FullName).
+  // The storage server records the binding and sync status but never writes the
+  // file: Word holds it open, and the client pushes changes through COM.
+  SOURCE_TYPE_WORD_LIVE = 7;
 }
 
 message SourceDescriptor {
