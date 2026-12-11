@@ -88,7 +88,7 @@ public sealed class WordLiveMirror
         Remember(state, blocks);
         _store.Save(tenantId, sessionId, state);
 
-        TryFocus(doc, new WordSpan(0, 0), focus);
+        TryFocus(doc, state.Kinds, new WordTarget(0, 0), focus);
         return new BindResult(doc.FullName, replaced, blocks.Count);
     }
 
@@ -122,19 +122,19 @@ public sealed class WordLiveMirror
         var w = raw.Widen(state.Fingerprints.Count);
         string mode;
         byte[] after;
-        WordSpan? focusSpan = null;
+        WordTarget? focusTarget = null;
         doc.BeginUndoRecord(UndoName);
         try
         {
-            if (TryTextEdit(doc, state, blocks, raw, out var textSpan))
+            if (TryTextEdit(doc, state, blocks, raw, out var textTarget))
             {
                 mode = "text";
-                focusSpan = textSpan;
+                focusTarget = textTarget;
             }
-            else if (TryDelete(doc, state, raw, out var deleteSpan))
+            else if (TryDelete(doc, state, raw, out var deleteTarget))
             {
                 mode = "partial";
-                focusSpan = deleteSpan;
+                focusTarget = deleteTarget;
             }
             else
             {
@@ -149,7 +149,7 @@ public sealed class WordLiveMirror
             }
             if (mode == "full")
             {
-                focusSpan = null;
+                focusTarget = null;
                 doc.ReplaceAll(FlatOpc.FromDocx(sessionBytes));
                 after = FlatOpc.ToDocx(doc.ReadFlatOpc());
             }
@@ -164,10 +164,7 @@ public sealed class WordLiveMirror
         state.WordHash = ContentHasher.ComputeContentHash(after);
         state.Diverged = false;
 
-        if (focusSpan is { } span)
-            TryFocus(doc, span, state.Focus);
-        else
-            FocusOnWindow(doc, state, w);
+        TryFocus(doc, state.Kinds, focusTarget ?? WindowTarget(state, w), state.Focus);
 
         return Record(tenantId, sessionId, state, new PushResult(PushStatus.Pushed, mode, verified,
             verified ? null : "Word shows the change, but its text differs slightly from the session (Word normalization)."));
@@ -246,13 +243,13 @@ public sealed class WordLiveMirror
 
     /// <summary>
     /// Only the text of one run of one plain paragraph changed (typically replace_text):
-    /// set just those characters through Range.Text. Word keeps its own formatting and,
-    /// with Track Changes on, records a word-level revision instead of a whole paragraph.
+    /// set just those characters. Word keeps its own formatting and, with Track Changes
+    /// on, records a word-level revision instead of a whole paragraph.
     /// </summary>
     private bool TryTextEdit(IWordDocument doc, MirrorState state, IReadOnlyList<BodyBlock> blocks,
-        ChangeWindow w, out WordSpan span)
+        ChangeWindow w, out WordTarget target)
     {
-        span = default;
+        target = default;
         var i = w.Start;
         if (w.BeforeEnd != i + 1 || w.AfterEnd != i + 1)
             return false;
@@ -269,10 +266,9 @@ public sealed class WordLiveMirror
 
         try
         {
-            var spans = doc.GetBlockSpans(state.Kinds.Take(i + 1).ToList());
-            var origin = spans[i].Start;
-            doc.SetText(new WordSpan(origin + edit.Start, origin + edit.End), edit.Text);
-            span = new WordSpan(origin + edit.Start, origin + edit.Start + edit.Text.Length);
+            if (!doc.TrySetText(state.Kinds, i, edit.Start, edit.End, edit.Text))
+                return false;
+            target = new WordTarget(i, i + 1, edit.Start, edit.Start + edit.Text.Length);
             return true;
         }
         catch (WordMirrorDivergedException ex)
@@ -283,22 +279,20 @@ public sealed class WordLiveMirror
     }
 
     /// <summary>
-    /// Blocks removed and nothing added, not at the end of the document: delete the
-    /// range in Word (a real deletion, also as a tracked change).
+    /// Blocks removed and nothing added, not at the end of the document: delete them
+    /// in Word (a real deletion, also as a tracked change).
     /// </summary>
-    private bool TryDelete(IWordDocument doc, MirrorState state, ChangeWindow w, out WordSpan span)
+    private bool TryDelete(IWordDocument doc, MirrorState state, ChangeWindow w, out WordTarget target)
     {
-        span = default;
+        target = default;
         if (!w.AfterEmpty || w.BeforeEmpty || w.BeforeEnd >= state.Kinds.Count)
             return false;
         if (state.Kinds.Take(w.BeforeEnd).Any(k => k == BlockKind.Other))
             return false;
         try
         {
-            var spans = doc.GetBlockSpans(state.Kinds.Take(w.BeforeEnd).ToList());
-            var start = spans[w.Start].Start;
-            doc.DeleteSpan(new WordSpan(start, spans[w.BeforeEnd - 1].End));
-            span = new WordSpan(start, start);
+            doc.DeleteBlocks(state.Kinds, w.Start, w.BeforeEnd);
+            target = new WordTarget(w.Start, w.Start);
             return true;
         }
         catch (WordMirrorDivergedException ex)
@@ -314,12 +308,10 @@ public sealed class WordLiveMirror
             return false;
         try
         {
-            var spans = doc.GetBlockSpans(state.Kinds.Take(w.BeforeEnd).ToList());
-            var span = new WordSpan(spans[w.Start].Start, spans[w.BeforeEnd - 1].End);
             if (w.AfterEmpty)
-                doc.DeleteSpan(span);
+                doc.DeleteBlocks(state.Kinds, w.Start, w.BeforeEnd);
             else
-                doc.ReplaceSpan(span, FlatOpc.FragmentFromDocx(sessionBytes, w.Start, w.AfterEnd));
+                doc.ReplaceBlocks(state.Kinds, w.Start, w.BeforeEnd, FlatOpc.FragmentFromDocx(sessionBytes, w.Start, w.AfterEnd));
             return true;
         }
         catch (WordMirrorDivergedException ex)
@@ -329,32 +321,21 @@ public sealed class WordLiveMirror
         }
     }
 
-    private void FocusOnWindow(IWordDocument doc, MirrorState state, ChangeWindow w)
+    /// <summary>The new blocks of the window (state already holds the new kinds).</summary>
+    private static WordTarget WindowTarget(MirrorState state, ChangeWindow w)
     {
-        if (state.Focus == WordFocus.None)
-            return;
-        try
-        {
-            var end = Math.Max(w.AfterEnd, w.Start + 1);
-            if (state.Kinds.Count == 0 || state.Kinds.Take(end).Any(k => k == BlockKind.Other))
-            {
-                TryFocus(doc, new WordSpan(0, 0), state.Focus);
-                return;
-            }
-            end = Math.Min(end, state.Kinds.Count);
-            var spans = doc.GetBlockSpans(state.Kinds.Take(end).ToList());
-            var first = spans[Math.Min(w.Start, spans.Count - 1)];
-            TryFocus(doc, new WordSpan(first.Start, spans[^1].End), state.Focus);
-        }
-        catch (Exception ex) when (ex is WordMirrorDivergedException or InvalidOperationException)
-        {
-            _logger.LogDebug(ex, "Could not move Word's selection to the change.");
-        }
+        if (state.Kinds.Count == 0 || state.Kinds.Take(Math.Max(w.AfterEnd, w.Start + 1)).Any(k => k == BlockKind.Other))
+            return new WordTarget(0, 0);
+        var end = Math.Min(Math.Max(w.AfterEnd, w.Start + 1), state.Kinds.Count);
+        var start = Math.Min(w.Start, end - 1);
+        return new WordTarget(start, end);
     }
 
-    private void TryFocus(IWordDocument doc, WordSpan span, WordFocus focus)
+    private void TryFocus(IWordDocument doc, IReadOnlyList<BlockKind> kinds, WordTarget target, WordFocus focus)
     {
-        try { doc.Focus(span, focus); }
+        if (focus == WordFocus.None)
+            return;
+        try { doc.Focus(kinds, target, focus); }
         catch (Exception ex) { _logger.LogDebug(ex, "Word focus failed."); }
     }
 

@@ -119,71 +119,26 @@ public sealed class ComWordDocument : IWordDocument
 
     public string ReadFlatOpc() => ComThread.Run(() => Doc.GetString("WordOpenXML"));
 
-    public IReadOnlyList<WordSpan> GetBlockSpans(IReadOnlyList<BlockKind> kinds) => ComThread.Run(() =>
+    public void ReplaceBlocks(IReadOnlyList<BlockKind> kinds, int start, int end, string flatOpc) => ComThread.Run(() =>
     {
-        var spans = new List<WordSpan>(kinds.Count);
-        using var scope = new ComScope();
-        var content = scope.Get(Doc, "Content");
-        var pos = content.GetInt("Start");
-        var storyEnd = content.GetInt("End");
-
-        foreach (var kind in kinds)
-        {
-            if (pos >= storyEnd)
-                throw new WordMirrorDivergedException("Word holds fewer blocks than expected.");
-
-            // Each block is released as soon as it is measured.
-            using var blockScope = new ComScope();
-            var at = blockScope.Get(Doc, "Range", pos, pos);
-            DispatchObject blockRange;
-            switch (kind)
-            {
-                case BlockKind.Table:
-                {
-                    var tables = blockScope.Get(at, "Tables");
-                    if (tables.GetInt("Count") == 0)
-                        throw new WordMirrorDivergedException($"Expected a table at position {pos}.");
-                    var table = blockScope.Get(tables, "Item", 1);
-                    blockRange = blockScope.Get(table, "Range");
-                    break;
-                }
-                case BlockKind.Paragraph:
-                {
-                    var paragraphs = blockScope.Get(at, "Paragraphs");
-                    var paragraph = blockScope.Get(paragraphs, "Item", 1);
-                    blockRange = blockScope.Get(paragraph, "Range");
-                    break;
-                }
-                default:
-                    throw new WordMirrorDivergedException($"Block kind {kind} cannot be located in Word.");
-            }
-
-            var start = blockRange.GetInt("Start");
-            var end = blockRange.GetInt("End");
-            if (end <= pos || start > pos)
-                throw new WordMirrorDivergedException($"Unexpected block span [{start},{end}) at position {pos}.");
-            spans.Add(new WordSpan(pos, end));
-            pos = end;
-        }
-        return (IReadOnlyList<WordSpan>)spans;
-    });
-
-    public void ReplaceSpan(WordSpan span, string flatOpc) => ComThread.Run(() =>
-    {
+        var span = SpanOf(kinds, start, end);
         using var range = Doc.GetObject("Range", span.Start, span.End);
         range.Call("InsertXML", flatOpc);
     });
 
-    public void DeleteSpan(WordSpan span) => ComThread.Run(() =>
+    public void DeleteBlocks(IReadOnlyList<BlockKind> kinds, int start, int end) => ComThread.Run(() =>
     {
+        var span = SpanOf(kinds, start, end);
         using var range = Doc.GetObject("Range", span.Start, span.End);
         range.Call("Delete");
     });
 
-    public void SetText(WordSpan span, string text) => ComThread.Run(() =>
+    public bool TrySetText(IReadOnlyList<BlockKind> kinds, int block, int charStart, int charEnd, string text) => ComThread.Run(() =>
     {
-        using var range = Doc.GetObject("Range", span.Start, span.End);
+        var origin = SpanOf(kinds, block, block + 1).Start;
+        using var range = Doc.GetObject("Range", origin + charStart, origin + charEnd);
         range.Set("Text", text);
+        return true;
     });
 
     public void ReplaceAll(string flatOpc) => ComThread.Run(() =>
@@ -192,14 +147,31 @@ public sealed class ComWordDocument : IWordDocument
         content.Call("InsertXML", flatOpc);
     });
 
-    public void Focus(WordSpan span, WordFocus focus) => ComThread.Run(() =>
+    public void Focus(IReadOnlyList<BlockKind> kinds, WordTarget target, WordFocus focus) => ComThread.Run(() =>
     {
         if (focus == WordFocus.None)
             return;
 
+        (int Start, int End) span;
+        if (target.CharStart is int cs)
+        {
+            var origin = SpanOf(kinds, target.StartBlock, target.StartBlock + 1).Start;
+            span = (origin + cs, origin + (target.CharEnd ?? cs));
+        }
+        else if (target.EndBlock > target.StartBlock)
+        {
+            span = SpanOf(kinds, target.StartBlock, target.EndBlock);
+        }
+        else
+        {
+            var at = target.StartBlock < kinds.Count
+                ? SpanOf(kinds, target.StartBlock, target.StartBlock + 1).Start
+                : kinds.Count == 0 ? 0 : SpanOf(kinds, kinds.Count - 1, kinds.Count).End - 1;
+            span = (at, at);
+        }
+
         using var scope = new ComScope();
-        var end = Math.Max(span.Start, span.End);
-        var range = scope.Get(Doc, "Range", span.Start, end);
+        var range = scope.Get(Doc, "Range", span.Start, span.End);
         var window = scope.Get(Doc, "ActiveWindow");
         range.Call("Select");
         window.Call("ScrollIntoView", range, true);
@@ -224,6 +196,64 @@ public sealed class ComWordDocument : IWordDocument
             // Window.Hwnd needs Word 2013+; Activate() above is enough otherwise.
         }
     });
+
+    /// <summary>
+    /// Character span of blocks [start, end), found by walking the body from its
+    /// start: each block is measured from the position where the previous one ended
+    /// (Range(pos,pos).Paragraphs(1) or .Tables(1)), so paragraphs inside tables are
+    /// never mistaken for top-level ones. Runs on the COM thread.
+    /// </summary>
+    private (int Start, int End) SpanOf(IReadOnlyList<BlockKind> kinds, int start, int end)
+    {
+        if (start < 0 || end > kinds.Count || end <= start)
+            throw new ArgumentOutOfRangeException(nameof(start), $"Invalid block range [{start},{end}).");
+
+        using var scope = new ComScope();
+        var content = scope.Get(Doc, "Content");
+        var pos = content.GetInt("Start");
+        var storyEnd = content.GetInt("End");
+        var spanStart = 0;
+
+        for (var i = 0; i < end; i++)
+        {
+            if (pos >= storyEnd)
+                throw new WordMirrorDivergedException("Word holds fewer blocks than expected.");
+
+            using var blockScope = new ComScope();
+            var at = blockScope.Get(Doc, "Range", pos, pos);
+            DispatchObject blockRange;
+            switch (kinds[i])
+            {
+                case BlockKind.Table:
+                {
+                    var tables = blockScope.Get(at, "Tables");
+                    if (tables.GetInt("Count") == 0)
+                        throw new WordMirrorDivergedException($"Expected a table at position {pos}.");
+                    var table = blockScope.Get(tables, "Item", 1);
+                    blockRange = blockScope.Get(table, "Range");
+                    break;
+                }
+                case BlockKind.Paragraph:
+                {
+                    var paragraphs = blockScope.Get(at, "Paragraphs");
+                    var paragraph = blockScope.Get(paragraphs, "Item", 1);
+                    blockRange = blockScope.Get(paragraph, "Range");
+                    break;
+                }
+                default:
+                    throw new WordMirrorDivergedException($"Block kind {kinds[i]} cannot be located in Word.");
+            }
+
+            var bStart = blockRange.GetInt("Start");
+            var bEnd = blockRange.GetInt("End");
+            if (bEnd <= pos || bStart > pos)
+                throw new WordMirrorDivergedException($"Unexpected block span [{bStart},{bEnd}) at position {pos}.");
+            if (i == start)
+                spanStart = pos;
+            pos = bEnd;
+        }
+        return (spanStart, pos);
+    }
 
     public bool TrackRevisions
     {

@@ -9,8 +9,13 @@ public enum BlockKind
     Other,
 }
 
-/// <summary>Character span [Start, End) of a block inside the Word document.</summary>
-public readonly record struct WordSpan(int Start, int End);
+/// <summary>
+/// Where to put Word's selection: top-level blocks [StartBlock, EndBlock), or, when
+/// <see cref="CharStart"/> is set, characters [CharStart, CharEnd) of block StartBlock.
+/// StartBlock == EndBlock means a caret at the start of that block (or at the end of
+/// the document when StartBlock is past the last block).
+/// </summary>
+public readonly record struct WordTarget(int StartBlock, int EndBlock, int? CharStart = null, int? CharEnd = null);
 
 /// <summary>How the Word window reacts after a change is pushed.</summary>
 public enum WordFocus
@@ -25,53 +30,53 @@ public enum WordFocus
 }
 
 /// <summary>
-/// A document open in a running Microsoft Word instance.
-/// Platform-neutral so the live mirror can be unit-tested with a fake;
-/// the real implementation is <see cref="Com.ComWordDocument"/> (Windows only).
+/// A document open in a running Microsoft Word instance, addressed by top-level
+/// body blocks (paragraphs and tables) rather than character positions, so that the
+/// same live mirror drives Word through COM (Windows) or through the Office.js
+/// add-in (Windows, Mac, Word on the web).
+///
+/// <c>kinds</c> describes the blocks Word is expected to hold, from the start of the
+/// body, at least up to the blocks addressed. Implementations throw
+/// <see cref="WordMirrorDivergedException"/> when Word does not match.
 /// </summary>
 public interface IWordDocument : IDisposable
 {
-    /// <summary>Full path as Word reports it (Document.FullName).</summary>
+    /// <summary>Full path or URL as Word reports it.</summary>
     string FullName { get; }
 
-    /// <summary>Whole document as a Flat OPC package (Document.WordOpenXML).</summary>
+    /// <summary>Whole document as a Flat OPC package.</summary>
     string ReadFlatOpc();
 
-    /// <summary>
-    /// Character spans of the first <paramref name="kinds"/>.Count top-level blocks,
-    /// walking the body from its start. <paramref name="kinds"/> describes the blocks
-    /// Word is expected to hold (paragraph or table).
-    /// </summary>
-    IReadOnlyList<WordSpan> GetBlockSpans(IReadOnlyList<BlockKind> kinds);
+    /// <summary>Replace blocks [start, end) with the body of a Flat OPC package.</summary>
+    void ReplaceBlocks(IReadOnlyList<BlockKind> kinds, int start, int end, string flatOpc);
 
-    /// <summary>Replace the span with the body of a Flat OPC package (Range.InsertXML).</summary>
-    void ReplaceSpan(WordSpan span, string flatOpc);
-
-    /// <summary>Delete the span.</summary>
-    void DeleteSpan(WordSpan span);
+    /// <summary>Delete blocks [start, end).</summary>
+    void DeleteBlocks(IReadOnlyList<BlockKind> kinds, int start, int end);
 
     /// <summary>
-    /// Replace the characters of the span with plain text (Range.Text): Word keeps the
-    /// formatting in place and, with Track Changes on, records a word-level revision.
+    /// Replace characters [charStart, charEnd) of paragraph <paramref name="block"/> with
+    /// plain text: Word keeps the formatting in place and, with Track Changes on,
+    /// records a word-level revision. Returns false when the backend cannot address
+    /// characters (the caller then replaces the whole block).
     /// </summary>
-    void SetText(WordSpan span, string text);
+    bool TrySetText(IReadOnlyList<BlockKind> kinds, int block, int charStart, int charEnd, string text);
 
     /// <summary>Replace the whole main story with a Flat OPC package.</summary>
     void ReplaceAll(string flatOpc);
 
     /// <summary>Select / scroll to / activate according to <paramref name="focus"/>.</summary>
-    void Focus(WordSpan span, WordFocus focus);
+    void Focus(IReadOnlyList<BlockKind> kinds, WordTarget target, WordFocus focus);
 
-    /// <summary>Document.TrackRevisions.</summary>
+    /// <summary>Track Changes on the document.</summary>
     bool TrackRevisions { get; set; }
 
-    /// <summary>Group the following edits into one entry of Word's undo stack.</summary>
+    /// <summary>Group the following edits into one entry of Word's undo stack (when supported).</summary>
     void BeginUndoRecord(string name);
 
     /// <summary>Close the undo group opened by <see cref="BeginUndoRecord"/>.</summary>
     void EndUndoRecord();
 
-    /// <summary>Document.Save().</summary>
+    /// <summary>Save the document in Word.</summary>
     void Save();
 }
 
