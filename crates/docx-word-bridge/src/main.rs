@@ -47,6 +47,8 @@ enum CertAction {
     Install,
     /// (Re)generate the CA and the localhost certificate without trusting them.
     Generate,
+    /// Stop trusting the local CA and delete the certificates.
+    Uninstall,
     /// Print the certificate paths.
     Path,
 }
@@ -92,8 +94,14 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Cert { action: CertAction::Uninstall } => {
+            cert::uninstall(&dir)?;
+            println!("docx-mcp local CA removed.");
+            Ok(())
+        }
         Command::Cert { action } => {
             let paths = match action {
+                CertAction::Uninstall => unreachable!("handled above"),
                 CertAction::Install => cert::install(&dir)?,
                 CertAction::Generate => cert::generate(&dir)?,
                 CertAction::Path => CertPaths::new(&dir),

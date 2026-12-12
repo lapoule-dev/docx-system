@@ -48,7 +48,7 @@ pub fn generate(dir: &Path) -> Result<CertPaths> {
     let now = OffsetDateTime::now_utc();
 
     let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
-    ca_params.distinguished_name.push(DnType::CommonName, "docx-mcp local CA");
+    ca_params.distinguished_name.push(DnType::CommonName, CA_COMMON_NAME);
     ca_params.distinguished_name.push(DnType::OrganizationName, "docx-mcp");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -82,6 +82,48 @@ pub fn install(dir: &Path) -> Result<CertPaths> {
     let paths = if paths.exist() { paths } else { generate(dir)? };
     trust_ca(&paths.ca)?;
     Ok(paths)
+}
+
+/// Name the CA is issued under (also how the OS stores find it on uninstall).
+pub const CA_COMMON_NAME: &str = "docx-mcp local CA";
+
+/// Stop trusting the local CA and delete the certificates (installers' uninstall).
+pub fn uninstall(dir: &Path) -> Result<()> {
+    let paths = CertPaths::new(dir);
+    untrust_ca(&paths.ca)?;
+    for file in [&paths.ca, &paths.ca_key, &paths.cert, &paths.key] {
+        if file.exists() {
+            std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn untrust_ca(_ca: &Path) -> Result<()> {
+    // certutil fails when the CA is not in the store: nothing to remove then.
+    let _ = Command::new("certutil")
+        .args(["-user", "-delstore", "Root", CA_COMMON_NAME])
+        .status()
+        .context("running certutil")?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn untrust_ca(ca: &Path) -> Result<()> {
+    if ca.exists() {
+        let _ = Command::new("security").arg("remove-trusted-cert").arg(ca).status();
+    }
+    let _ = Command::new("security")
+        .args(["delete-certificate", "-c", CA_COMMON_NAME])
+        .status()
+        .context("running security delete-certificate")?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn untrust_ca(_ca: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(windows)]

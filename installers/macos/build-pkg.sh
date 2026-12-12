@@ -1,7 +1,8 @@
 #!/bin/bash
 # =============================================================================
 # macOS Package Builder for DocX MCP Server
-# Creates a signed .pkg installer with optional notarization
+# Creates a signed .pkg installer with optional notarization: docx-mcp, docx-cli,
+# docx-word-bridge and the Word add-in (sideloaded for the logged-in user)
 # =============================================================================
 
 set -euo pipefail
@@ -12,6 +13,8 @@ set -euo pipefail
 APP_NAME="DocX MCP Server"
 APP_IDENTIFIER="com.docxmcp.server"
 CLI_IDENTIFIER="com.docxmcp.cli"
+BRIDGE_IDENTIFIER="com.docxmcp.word-bridge"
+ADDIN_SHARE="/usr/local/share/docx-mcp/word-addin"
 INSTALL_LOCATION="/usr/local/bin"
 
 # Default values (can be overridden via environment or arguments)
@@ -35,6 +38,8 @@ OUTPUT_DIR="${DIST_DIR}/installers"
 BINARY_DIR="${DIST_DIR}/macos-${ARCH}"
 MCP_BINARY="${BINARY_DIR}/docx-mcp"
 CLI_BINARY="${BINARY_DIR}/docx-cli"
+BRIDGE_BINARY="${BINARY_DIR}/docx-word-bridge"
+ADDIN_MANIFEST="${PROJECT_ROOT}/website/public/word-addin/manifest.xml"
 
 # -----------------------------------------------------------------------------
 # Helper Functions
@@ -120,6 +125,13 @@ BUILD_DIR="${DIST_DIR}/pkg-build-${ARCH}"
 BINARY_DIR="${DIST_DIR}/macos-${ARCH}"
 MCP_BINARY="${BINARY_DIR}/docx-mcp"
 CLI_BINARY="${BINARY_DIR}/docx-cli"
+BRIDGE_BINARY="${BINARY_DIR}/docx-word-bridge"
+
+case "${ARCH}" in
+    arm64) HOST_ARCHS="arm64" ;;
+    x64) HOST_ARCHS="x86_64" ;;
+    *) HOST_ARCHS="arm64,x86_64" ;;
+esac
 
 # -----------------------------------------------------------------------------
 # Validation
@@ -127,6 +139,8 @@ CLI_BINARY="${BINARY_DIR}/docx-cli"
 log "Validating configuration..."
 
 [[ -f "${MCP_BINARY}" ]] || error "MCP binary not found: ${MCP_BINARY}"
+[[ -f "${BRIDGE_BINARY}" ]] || error "Word bridge binary not found: ${BRIDGE_BINARY}"
+[[ -f "${ADDIN_MANIFEST}" ]] || error "Word add-in manifest not found: ${ADDIN_MANIFEST}"
 
 if [[ "${NOTARIZE}" == "true" ]]; then
     [[ -n "${SIGNING_IDENTITY}" ]] || error "Code signing identity required for notarization"
@@ -184,7 +198,26 @@ if [[ -f "${CLI_BINARY}" ]]; then
     chmod 755 "${PKG_ROOT}${INSTALL_LOCATION}/docx-cli"
 fi
 
+cp "${BRIDGE_BINARY}" "${PKG_ROOT}${INSTALL_LOCATION}/docx-word-bridge"
+chmod 755 "${PKG_ROOT}${INSTALL_LOCATION}/docx-word-bridge"
+
+mkdir -p "${PKG_ROOT}${ADDIN_SHARE}"
+cp "${ADDIN_MANIFEST}" "${PKG_ROOT}${ADDIN_SHARE}/manifest.xml"
+chmod 644 "${PKG_ROOT}${ADDIN_SHARE}/manifest.xml"
+cat > "${PKG_ROOT}${ADDIN_SHARE}/uninstall.sh" <<'SCRIPT'
+#!/bin/bash
+# Remove the docx-mcp Word add-in for the current user (run without sudo).
+set -u
+pkill -x docx-word-bridge 2>/dev/null || true
+/usr/local/bin/docx-word-bridge cert uninstall || true
+rm -f "$HOME/Library/Containers/com.microsoft.Word/Data/Documents/wef/docx-mcp-live.manifest.xml"
+rm -rf "$HOME/Library/Application Support/docx-mcp/word-bridge"
+echo "docx-mcp Word add-in removed for $(whoami). Restart Word."
+SCRIPT
+chmod 755 "${PKG_ROOT}${ADDIN_SHARE}/uninstall.sh"
+
 # Sign binaries before packaging
+sign_binary "${PKG_ROOT}${INSTALL_LOCATION}/docx-word-bridge" "${BRIDGE_IDENTIFIER}"
 sign_binary "${PKG_ROOT}${INSTALL_LOCATION}/docx-mcp" "${APP_IDENTIFIER}"
 if [[ -f "${PKG_ROOT}${INSTALL_LOCATION}/docx-cli" ]]; then
     sign_binary "${PKG_ROOT}${INSTALL_LOCATION}/docx-cli" "${CLI_IDENTIFIER}"
@@ -198,6 +231,26 @@ cat > "${PKG_SCRIPTS}/postinstall" <<'SCRIPT'
 # Ensure binaries are executable
 chmod 755 /usr/local/bin/docx-mcp 2>/dev/null || true
 chmod 755 /usr/local/bin/docx-cli 2>/dev/null || true
+chmod 755 /usr/local/bin/docx-word-bridge 2>/dev/null || true
+
+# Word add-in, for the logged-in user, in their GUI session.
+ADDIN_SHARE=/usr/local/share/docx-mcp/word-addin
+CONSOLE_USER=$(stat -f%Su /dev/console)
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" ]]; then
+    CONSOLE_UID=$(id -u "${CONSOLE_USER}")
+    CONSOLE_HOME=$(dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory | awk '{print $2}')
+    as_console_user() { launchctl asuser "${CONSOLE_UID}" sudo -u "${CONSOLE_USER}" "$@"; }
+
+    # Sideload the add-in into Word for Mac.
+    WEF="${CONSOLE_HOME}/Library/Containers/com.microsoft.Word/Data/Documents/wef"
+    as_console_user mkdir -p "${WEF}"
+    as_console_user cp "${ADDIN_SHARE}/manifest.xml" "${WEF}/docx-mcp-live.manifest.xml"
+
+    # Trust the bridge's local CA (macOS asks for the user's password).
+    if ! as_console_user /usr/local/bin/docx-word-bridge cert install; then
+        echo "Could not trust the local certificate: run 'docx-word-bridge cert install' in Terminal."
+    fi
+fi
 
 # Create sessions directory for current user
 if [[ -n "${USER}" ]] && [[ "${USER}" != "root" ]]; then
@@ -232,7 +285,7 @@ cat > "${DISTRIBUTION_XML}" <<EOF
     <title>${APP_NAME}</title>
     <organization>${APP_IDENTIFIER}</organization>
     <domains enable_localSystem="true" enable_currentUserHome="false"/>
-    <options customize="never" require-scripts="false" hostArchitectures="${ARCH}"/>
+    <options customize="never" require-scripts="false" hostArchitectures="${HOST_ARCHS}"/>
 
     <welcome file="welcome.html"/>
     <license file="license.html"/>
@@ -277,6 +330,8 @@ cat > "${RESOURCES_DIR}/welcome.html" <<EOF
     <ul>
         <li><strong>docx-mcp</strong> - MCP server for AI-powered Word document manipulation (storage engine built-in)</li>
         <li><strong>docx-cli</strong> - Command-line interface for direct operations (storage engine built-in)</li>
+        <li><strong>docx-word-bridge</strong> - Local relay between docx-mcp and Microsoft Word (started on demand)</li>
+        <li><strong>Word add-in</strong> - Shows docx-mcp edits live in Word, installed for your account (macOS asks for your password to trust a local certificate)</li>
     </ul>
     <p>The tools will be installed to <code>/usr/local/bin</code> and will be available from the terminal immediately after installation.</p>
 </body>
@@ -328,6 +383,10 @@ cat > "${RESOURCES_DIR}/conclusion.html" <<EOF
     <p>Open Terminal and run:</p>
     <pre>docx-mcp --help
 docx-cli --help</pre>
+
+    <p><strong>Word add-in:</strong> restart Word, then open <em>Home › docx-mcp › Live mirror</em> in the document to show live.
+    If the certificate prompt was dismissed, run <code>docx-word-bridge cert install</code>.
+    Remove it with <code>/usr/local/share/docx-mcp/word-addin/uninstall.sh</code>.</p>
 
     <p>For documentation and updates, visit:</p>
     <p><a href="https://github.com/valdo404/docx-mcp">https://github.com/valdo404/docx-mcp</a></p>
