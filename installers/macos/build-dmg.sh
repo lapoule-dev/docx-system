@@ -73,6 +73,8 @@ if [[ ! -f "${PKG_FILE}" ]]; then
     log "PKG not found, building it first..."
     VERSION="${VERSION}" ARCH="${ARCH}" SIGNING_IDENTITY="${SIGNING_IDENTITY}" \
         INSTALLER_SIGNING_IDENTITY="${INSTALLER_SIGNING_IDENTITY:-}" \
+        NOTARIZE="${NOTARIZE}" APPLE_ID="${APPLE_ID}" APPLE_TEAM_ID="${APPLE_TEAM_ID}" \
+        NOTARYTOOL_PASSWORD="${NOTARYTOOL_PASSWORD}" \
         "${SCRIPT_DIR}/build-pkg.sh"
 fi
 
@@ -177,20 +179,15 @@ hdiutil convert "${TEMP_DMG}" \
 # Sign DMG
 if [[ -n "${SIGNING_IDENTITY}" ]]; then
     log "Signing DMG..."
-    codesign --force --sign "${SIGNING_IDENTITY}" "${OUTPUT_DMG}"
+    codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${OUTPUT_DMG}"
+    codesign --verify --strict --verbose=2 "${OUTPUT_DMG}"
 fi
 
-# Notarize
+# Notarize (the pkg inside is already notarized and stapled by build-pkg.sh)
 if [[ "${NOTARIZE}" == "true" ]]; then
-    log "Submitting DMG for notarization..."
-    xcrun notarytool submit "${OUTPUT_DMG}" \
-        --apple-id "${APPLE_ID}" \
-        --team-id "${APPLE_TEAM_ID}" \
-        --password "${NOTARYTOOL_PASSWORD}" \
-        --wait
-
-    log "Stapling notarization ticket..."
-    xcrun stapler staple "${OUTPUT_DMG}"
+    [[ -n "${SIGNING_IDENTITY}" ]] || error "Code signing identity required to notarize the DMG"
+    APPLE_ID="${APPLE_ID}" APPLE_TEAM_ID="${APPLE_TEAM_ID}" NOTARYTOOL_PASSWORD="${NOTARYTOOL_PASSWORD}" \
+        "${SCRIPT_DIR}/notarize.sh" "${OUTPUT_DMG}"
 fi
 
 log "Build complete!"
