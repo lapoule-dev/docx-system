@@ -108,6 +108,12 @@ Installation:
 After installation, binaries will be available at:
   /usr/local/bin/docx-mcp          (MCP server with built-in storage)
   /usr/local/bin/docx-cli          (CLI tool with built-in storage)
+  /usr/local/bin/docx-word-bridge  (local relay for the Word add-in, started on demand)
+
+Word add-in (live mirror):
+  Installed for the logged-in user. Restart Word, then open
+  Home > docx-mcp > Live mirror in the document to show live.
+  If the certificate prompt was dismissed: docx-word-bridge cert install
 
 Quick Start:
   docx-mcp --help
