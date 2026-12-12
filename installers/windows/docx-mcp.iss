@@ -66,6 +66,14 @@ VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=MCP Server for Microsoft Word Document Manipulation
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#NumericVersion}
+;
+; Authenticode: with /DSignInstaller, Inno signs the setup and its uninstaller through
+; the "signhook" tool, defined on the command line, e.g.
+;   iscc /DSignInstaller "/Ssignhook=pwsh.exe -NoProfile -File $q<repo>\.github\scripts\sign-windows.ps1$q $f" ...
+#ifdef SignInstaller
+SignTool=signhook
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
