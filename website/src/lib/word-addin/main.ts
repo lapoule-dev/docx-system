@@ -8,14 +8,14 @@ const t = fr
   ? {
       connecting: 'Connexion au bridge local…',
       connected: 'Connecté : les modifications de docx-mcp s’affichent en direct.',
-      disconnected: 'Bridge injoignable. Lancez « docx-word-bridge » sur ce poste (une première fois : « docx-word-bridge cert install »).',
+      disconnected: 'En attente de docx-mcp : le bridge local démarre dès que docx-mcp ouvre ce document (word_open). Sans l’installateur, lancez « docx-word-bridge cert install » une fois.',
       unsupported: 'Cette version de Word ne prend pas en charge WordApi 1.3.',
       unsaved: 'Enregistrez d’abord le document : docx-mcp le retrouve par son chemin.',
     }
   : {
       connecting: 'Connecting to the local bridge…',
       connected: 'Connected: docx-mcp edits show up live.',
-      disconnected: 'Bridge unreachable. Run “docx-word-bridge” on this machine (first time: “docx-word-bridge cert install”).',
+      disconnected: 'Waiting for docx-mcp: the local bridge starts when docx-mcp opens this document (word_open). Without the installer, run “docx-word-bridge cert install” once.',
       unsupported: 'This version of Word does not support WordApi 1.3.',
       unsaved: 'Save the document first: docx-mcp finds it by its path.',
     };

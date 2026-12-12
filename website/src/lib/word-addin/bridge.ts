@@ -70,7 +70,7 @@ export class BridgeConnection {
       this.events.state('disconnected');
       if (this.stopped) return;
       this.timer = setTimeout(() => this.connect(), this.retryMs);
-      this.retryMs = Math.min(this.retryMs * 2, 15000);
+      this.retryMs = Math.min(this.retryMs * 2, 5000);
     };
     socket.onerror = () => {
       // onclose follows; nothing else to do.

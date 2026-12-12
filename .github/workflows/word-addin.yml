@@ -1,0 +1,261 @@
+name: Word Add-in
+
+# Manual only: installers for the docx-mcp Word add-in (Office.js task pane +
+# local docx-word-bridge). The task pane itself is deployed with the website.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Installer version (default: tag name, else 0.0.0-dev)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  # ===========================================================================
+  # Add-in: unit tests, manifest checks, site build
+  # ===========================================================================
+  addin:
+    name: Add-in (tests + manifest)
+    runs-on: ubuntu-latest
+    outputs:
+      addin-id: ${{ steps.manifest.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Unit tests
+        working-directory: website
+        run: npm run test:word-addin
+
+      - name: Check manifest
+        id: manifest
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, sys, uuid, xml.etree.ElementTree as ET
+          path = 'website/public/word-addin/manifest.xml'
+          root = ET.parse(path).getroot()
+          ns = {'o': 'http://schemas.microsoft.com/office/appforoffice/1.1'}
+          addin_id = root.find('o:Id', ns).text.strip()
+          uuid.UUID(addin_id)
+          text = open(path, encoding='utf-8').read()
+          for url in re.findall(r'https://[^"<\s]+', text):
+              if url.startswith('http://schemas.') or '/office/' in url:
+                  continue
+              if not url.startswith('https://docx.lapoule.dev'):
+                  sys.exit(f'unexpected URL in manifest: {url}')
+          for icon in re.findall(r'https://docx\.lapoule\.dev/(word-addin/icon-\d+\.png)', text):
+              open('website/public/' + icon, 'rb').close()
+          print(f'id={addin_id}')
+          PY
+
+      - name: Build site
+        working-directory: website
+        run: npm run build
+
+      - name: Upload manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-addin-manifest
+          path: website/public/word-addin/manifest.xml
+
+  # ===========================================================================
+  # Bridge: tests on Linux
+  # ===========================================================================
+  bridge-test:
+    name: docx-word-bridge tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy -p docx-word-bridge --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test -p docx-word-bridge
+
+  # ===========================================================================
+  # Windows installers (x64 + arm64), per-user, no admin rights
+  # ===========================================================================
+  installer-windows:
+    name: Windows add-in installer ${{ matrix.arch }}
+    needs: [addin, bridge-test]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            machine: '0x8664'
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            machine: '0xAA64'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Put LLVM on PATH (ring needs clang for arm64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build docx-word-bridge
+        run: cargo build --release --target ${{ matrix.target }} -p docx-word-bridge
+
+      - name: Stage binary and check architecture
+        shell: pwsh
+        run: |
+          $out = "dist/windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/docx-word-bridge.exe" $out
+          $bytes = [IO.File]::ReadAllBytes("$out/docx-word-bridge.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne [int]'${{ matrix.machine }}') { throw ("docx-word-bridge.exe has machine 0x{0:X4}, expected ${{ matrix.machine }}" -f $machine) }
+          Write-Host ("docx-word-bridge.exe: {0:N1} MB, machine 0x{1:X4}" -f ($bytes.Length / 1MB), $machine)
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $version = '${{ inputs.version }}'
+          if (-not $version) {
+            if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $version = $matches[1] } else { $version = '0.0.0-dev' }
+          }
+          echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build installer
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.4
+        with:
+          path: installers/windows/docx-word-addin.iss
+          options: /DMyAppVersion=${{ steps.version.outputs.VERSION }} /DMyAppArch=${{ matrix.arch }} /DAddinId=${{ needs.addin.outputs.addin-id }}
+
+      - name: Sign (if a certificate is configured)
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE)) {
+            Write-Host "No Windows certificate configured, skipping signing"
+            exit 0
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP "certificate.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          try {
+            $installer = Get-ChildItem "dist/installers/docx-word-addin-*.exe" | Select-Object -First 1
+            & signtool sign /f $certPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 $installer.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+          } finally {
+            Remove-Item $certPath -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-addin-windows-${{ matrix.arch }}
+          path: dist/installers/docx-word-addin-*.exe
+
+  # ===========================================================================
+  # macOS installer (universal pkg)
+  # ===========================================================================
+  installer-macos:
+    name: macOS add-in installer (universal)
+    needs: [addin, bridge-test]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build docx-word-bridge (arm64 + x86_64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p docx-word-bridge
+          cargo build --release --target x86_64-apple-darwin -p docx-word-bridge
+
+      - name: Universal binary
+        run: |
+          mkdir -p dist/macos-universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/docx-word-bridge \
+            target/x86_64-apple-darwin/release/docx-word-bridge \
+            -output dist/macos-universal/docx-word-bridge
+          lipo -info dist/macos-universal/docx-word-bridge
+          lipo dist/macos-universal/docx-word-bridge -verify_arch arm64 x86_64
+
+      - name: Version
+        id: version
+        run: |
+          VERSION='${{ inputs.version }}'
+          if [[ -z "$VERSION" ]]; then
+            if [[ "$GITHUB_REF" =~ ^refs/tags/v(.+)$ ]]; then VERSION="${BASH_REMATCH[1]}"; else VERSION=0.0.0-dev; fi
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Import Apple certificates (if configured)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$APPLE_CERTIFICATE" ]]; then
+            echo "No Apple certificate configured, building unsigned"
+            exit 0
+          fi
+          KEYCHAIN_PATH=$RUNNER_TEMP/addin-signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          security import "$RUNNER_TEMP/app.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          rm "$RUNNER_TEMP/app.p12"
+          if [[ -n "$APPLE_INSTALLER_CERTIFICATE" ]]; then
+            echo "$APPLE_INSTALLER_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+            security import "$RUNNER_TEMP/installer.p12" -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            rm "$RUNNER_TEMP/installer.p12"
+          fi
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          APP_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          INSTALLER_IDENTITY=$(security find-identity -v "$KEYCHAIN_PATH" | grep "Developer ID Installer" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "APP_SIGNING_IDENTITY=$APP_IDENTITY" >> "$GITHUB_ENV"
+          echo "INSTALLER_SIGNING_IDENTITY=$INSTALLER_IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Build pkg
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          ARCH: universal
+          SIGNING_IDENTITY: ${{ env.APP_SIGNING_IDENTITY }}
+          INSTALLER_SIGNING_IDENTITY: ${{ env.INSTALLER_SIGNING_IDENTITY }}
+        run: ./installers/macos/build-word-addin-pkg.sh
+
+      - name: Cleanup keychain
+        if: ${{ always() && env.KEYCHAIN_PATH != '' }}
+        run: security delete-keychain "$KEYCHAIN_PATH" || true
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-addin-macos-universal
+          path: dist/installers/docx-word-addin-*.pkg
