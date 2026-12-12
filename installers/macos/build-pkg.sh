@@ -72,7 +72,7 @@ Options:
     -a, --arch ARCH             Architecture: arm64 or x64 (default: ${ARCH})
     -s, --sign IDENTITY         Developer ID Application certificate identity
     -i, --installer-sign ID     Developer ID Installer certificate identity
-    -n, --notarize              Enable notarization (requires Apple ID credentials)
+    -n, --notarize              Enable notarization (API key or Apple ID, see notarize.sh)
     --apple-id EMAIL            Apple ID for notarization
     --team-id TEAM_ID           Apple Developer Team ID
     --password PASSWORD         App-specific password or keychain reference
@@ -87,6 +87,9 @@ Environment Variables:
     APPLE_ID                    Apple ID email
     APPLE_TEAM_ID               Developer Team ID
     NOTARYTOOL_PASSWORD         App-specific password
+    APPLE_API_KEY_PATH          App Store Connect API key (.p8), instead of Apple ID
+    APPLE_API_KEY_ID            API key ID
+    APPLE_API_ISSUER_ID         API key issuer ID
 
 Examples:
     # Unsigned build
@@ -143,11 +146,9 @@ log "Validating configuration..."
 [[ -f "${ADDIN_MANIFEST}" ]] || error "Word add-in manifest not found: ${ADDIN_MANIFEST}"
 
 if [[ "${NOTARIZE}" == "true" ]]; then
-    [[ -n "${SIGNING_IDENTITY}" ]] || error "Code signing identity required for notarization"
-    [[ -n "${INSTALLER_SIGNING_IDENTITY}" ]] || error "Installer signing identity required for notarization"
-    [[ -n "${APPLE_ID}" ]] || error "Apple ID required for notarization"
-    [[ -n "${APPLE_TEAM_ID}" ]] || error "Team ID required for notarization"
-    [[ -n "${NOTARYTOOL_PASSWORD}" ]] || error "Notarytool password required for notarization"
+    [[ -n "${SIGNING_IDENTITY}" ]] || error "Code signing identity (Developer ID Application) required for notarization"
+    [[ -n "${INSTALLER_SIGNING_IDENTITY}" ]] || error "Installer signing identity (Developer ID Installer) required for notarization"
+    # Credentials are checked by notarize.sh (API key or Apple ID).
 fi
 
 # -----------------------------------------------------------------------------
@@ -180,7 +181,12 @@ sign_binary() {
             "${binary}"
 
         log "Verifying signature..."
-        codesign --verify --verbose=2 "${binary}"
+        codesign --verify --strict --verbose=2 "${binary}"
+        # Notarization requires the hardened runtime and a secure timestamp.
+        codesign --display --verbose=4 "${binary}" 2>&1 | grep -q "flags=.*runtime" \
+            || error "${binary}: hardened runtime missing"
+        codesign --display --verbose=4 "${binary}" 2>&1 | grep -q "^Timestamp=" \
+            || error "${binary}: secure timestamp missing"
     else
         log "Skipping code signing (no identity provided)"
     fi
@@ -418,21 +424,8 @@ log "Package created: ${OUTPUT_PKG}"
 # Notarization
 # -----------------------------------------------------------------------------
 if [[ "${NOTARIZE}" == "true" ]]; then
-    log "Submitting package for notarization..."
-
-    xcrun notarytool submit "${OUTPUT_PKG}" \
-        --apple-id "${APPLE_ID}" \
-        --team-id "${APPLE_TEAM_ID}" \
-        --password "${NOTARYTOOL_PASSWORD}" \
-        --wait
-
-    log "Stapling notarization ticket..."
-    xcrun stapler staple "${OUTPUT_PKG}"
-
-    log "Verifying notarization..."
-    xcrun stapler validate "${OUTPUT_PKG}"
-
-    log "Package notarized successfully!"
+    APPLE_ID="${APPLE_ID}" APPLE_TEAM_ID="${APPLE_TEAM_ID}" NOTARYTOOL_PASSWORD="${NOTARYTOOL_PASSWORD}" \
+        "${SCRIPT_DIR}/notarize.sh" "${OUTPUT_PKG}"
 fi
 
 # -----------------------------------------------------------------------------
