@@ -417,6 +417,16 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: [test, build-storage-desktop, word-addin-check]
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write  # Azure Artifact Signing (OIDC), unused otherwise
+    env:
+      # Authenticode (docs/windows-signing.md): thumbprint | pfx | artifact-signing | none.
+      WINDOWS_SIGNING_MODE: ${{ vars.WINDOWS_SIGNING_MODE }}
+      # Tag builds must be signed; set the variable to 'true' to require it everywhere.
+      WINDOWS_SIGNING_REQUIRED: ${{ startsWith(github.ref, 'refs/tags/v') || vars.WINDOWS_SIGNING_REQUIRED == 'true' }}
+      WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
+      WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
     strategy:
       matrix:
         arch: [x64, arm64]
@@ -489,6 +499,83 @@ jobs:
           }
           echo "VERSION=$version" >> $env:GITHUB_OUTPUT
 
+      - name: Configure Authenticode signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $mode = "$env:WINDOWS_SIGNING_MODE".Trim().ToLowerInvariant()
+          # Backward compatibility: the WINDOWS_CERTIFICATE secret alone means a PFX.
+          if (($mode -eq '' -or $mode -eq 'pfx') -and $env:WINDOWS_CERTIFICATE) {
+            $mode = 'pfx'
+            $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            echo "WINDOWS_PFX_PATH=$pfx" >> $env:GITHUB_ENV
+            echo "::add-mask::$env:WINDOWS_CERTIFICATE_PASSWORD"
+            echo "WINDOWS_PFX_PASSWORD=$env:WINDOWS_CERTIFICATE_PASSWORD" >> $env:GITHUB_ENV
+          }
+          if ($mode -eq '') { $mode = 'none' }
+          if ($mode -eq 'none' -and $env:WINDOWS_SIGNING_REQUIRED -eq 'true') {
+            throw "This build must be signed (tag build or WINDOWS_SIGNING_REQUIRED) but no signing is configured."
+          }
+          echo "WINDOWS_SIGNING_MODE=$mode" >> $env:GITHUB_ENV
+          Write-Host "Authenticode signing mode: $mode (required: $env:WINDOWS_SIGNING_REQUIRED)"
+
+      - name: Azure login (Artifact Signing)
+        if: env.WINDOWS_SIGNING_MODE == 'artifact-signing'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Artifact Signing client
+        if: env.WINDOWS_SIGNING_MODE == 'artifact-signing'
+        shell: pwsh
+        env:
+          ARTIFACT_SIGNING_PACKAGE: ${{ vars.ARTIFACT_SIGNING_PACKAGE || 'Microsoft.Trusted.Signing.Client' }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          foreach ($v in 'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE') {
+            if (-not [Environment]::GetEnvironmentVariable($v)) { throw "Repository variable $v is required for artifact-signing." }
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'artifact-signing'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir 'client.zip'
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/$env:ARTIFACT_SIGNING_PACKAGE" -OutFile $zip
+          Expand-Archive $zip -DestinationPath (Join-Path $dir 'client') -Force
+          $dlib = Get-ChildItem (Join-Path $dir 'client') -Recurse -Filter Azure.CodeSigning.Dlib.dll |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll (x64) not found in $env:ARTIFACT_SIGNING_PACKAGE" }
+          $metadata = Join-Path $dir 'metadata.json'
+          @{
+            Endpoint = $env:ARTIFACT_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:ARTIFACT_SIGNING_ACCOUNT
+            CertificateProfileName = $env:ARTIFACT_SIGNING_PROFILE
+          } | ConvertTo-Json | Set-Content $metadata -Encoding utf8
+          echo "ARTIFACT_SIGNING_DLIB=$($dlib.FullName)" >> $env:GITHUB_ENV
+          echo "ARTIFACT_SIGNING_METADATA=$metadata" >> $env:GITHUB_ENV
+
+      - name: Sign binaries
+        shell: pwsh
+        run: |
+          .github/scripts/sign-windows.ps1 `
+            dist/windows-${{ matrix.arch }}/docx-mcp.exe `
+            dist/windows-${{ matrix.arch }}/docx-cli.exe `
+            dist/windows-${{ matrix.arch }}/docx-word-bridge.exe
+
+      - name: Verify binary signatures
+        if: env.WINDOWS_SIGNING_MODE != 'none'
+        shell: pwsh
+        run: |
+          .github/scripts/verify-windows-signatures.ps1 `
+            dist/windows-${{ matrix.arch }}/docx-mcp.exe `
+            dist/windows-${{ matrix.arch }}/docx-cli.exe `
+            dist/windows-${{ matrix.arch }}/docx-word-bridge.exe
+
       - name: Prepare Inno Setup script
         shell: pwsh
         run: |
@@ -506,31 +593,37 @@ jobs:
 
           Set-Content "installers/windows/docx-mcp-build.iss" $issContent
 
-      - name: Build installer
-        uses: Minionguyjpro/Inno-Setup-Action@v1.2.4
-        with:
-          path: installers/windows/docx-mcp-build.iss
-          options: /DMyAppVersion=${{ steps.version.outputs.VERSION }} /DMyAppArch=${{ matrix.arch }} /DAddinId=${{ needs.word-addin-check.outputs.addin-id }}
-
-      - name: Sign installer (if certificate available)
+      - name: Build installer (signed through Inno's SignTool hook)
         shell: pwsh
-        env:
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE)) {
-            Write-Host "No Windows certificate configured, skipping signing"
-            exit 0
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
           }
+          $isccArgs = @(
+            "/DMyAppVersion=${{ steps.version.outputs.VERSION }}",
+            "/DMyAppArch=${{ matrix.arch }}",
+            "/DAddinId=${{ needs.word-addin-check.outputs.addin-id }}"
+          )
+          if ($env:WINDOWS_SIGNING_MODE -ne 'none') {
+            $script = Join-Path $env:GITHUB_WORKSPACE '.github\scripts\sign-windows.ps1'
+            # $q and $f are Inno placeholders (quote, quoted file name): keep them literal.
+            $isccArgs += @('/DSignInstaller', ('/Ssignhook=pwsh.exe -NoProfile -ExecutionPolicy Bypass -File $q' + $script + '$q $f'))
+          }
+          & $iscc @isccArgs installers/windows/docx-mcp-build.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 
-          $certBytes = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
-          $certPath = "certificate.pfx"
-          [IO.File]::WriteAllBytes($certPath, $certBytes)
+      - name: Verify installer signature
+        if: env.WINDOWS_SIGNING_MODE != 'none'
+        shell: pwsh
+        run: .github/scripts/verify-windows-signatures.ps1 (Get-ChildItem dist/installers/*.exe).FullName
 
-          $installer = Get-ChildItem "dist/installers/*.exe" | Select-Object -First 1
-          & signtool sign /f $certPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 $installer.FullName
-
-          Remove-Item $certPath
+      - name: Remove signing material
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:WINDOWS_PFX_PATH) { Remove-Item $env:WINDOWS_PFX_PATH -Force -ErrorAction SilentlyContinue }
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
